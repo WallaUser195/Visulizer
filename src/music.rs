@@ -97,6 +97,11 @@ pub struct Tempo {
     pub next_beat: f64,
     /// Beats emitted so far (for bar counting).
     pub count: u64,
+    /// A tempo has been committed to (changes now need sustained, strong evidence).
+    pub locked: bool,
+    /// Challenger tempo (period in hops) and how many checks in a row it has won.
+    pub candidate: f32,
+    pub streak: u32,
 }
 
 /// Published musical analysis.
@@ -399,6 +404,30 @@ impl MusicAnalyzer {
         self.sensitivity = sensitivity;
     }
 
+    /// A new song started: forget song-level state (tempo, key, beats). `seed` is what we
+    /// remembered about this song last time, if anything.
+    pub fn reset_song(&mut self, s: &mut MusicShared, seed: Option<&crate::trackcache::TrackStats>) {
+        self.key_chroma = [0.0; 12];
+        s.tempo = Tempo::default();
+        s.key = None;
+        s.beats.clear();
+        let Some(seed) = seed else { return };
+        if let Some(bpm) = seed.bpm.filter(|b| *b > 30.0) {
+            s.tempo.period = 60.0 * self.hop_rate / bpm;
+            s.tempo.bpm = bpm;
+            s.tempo.confidence = seed.tempo_confidence;
+            s.tempo.locked = true;
+        }
+        if let Some(tonic) = seed.key_tonic {
+            s.key = Some(Key { tonic, minor: seed.key_minor, confidence: seed.key_confidence });
+            // Start the key memory from that key's profile so it holds unless the music disagrees.
+            let profile = if seed.key_minor { &MINOR } else { &MAJOR };
+            for i in 0..12 {
+                self.key_chroma[(i + tonic) % 12] = profile[i] * 0.5;
+            }
+        }
+    }
+
     fn yin(&mut self) -> Pitch {
         let sr = self.rate / YIN_DOWN as f32;
         let n = self.yin_buf.len();
@@ -470,7 +499,7 @@ fn update_key(s: &mut MusicShared, key_chroma: &[f32; 12]) {
 /// for tempos near 120 BPM (avoids half/double-time picks).
 fn update_tempo(s: &mut MusicShared) {
     let hr = s.hop_rate;
-    let n = ((8.0 * hr) as usize).min(s.onset.len());
+    let n = ((12.0 * hr) as usize).min(s.onset.len());
     if n < (3.0 * hr) as usize {
         return;
     }
@@ -501,14 +530,56 @@ fn update_tempo(s: &mut MusicShared) {
     let (a, b, c) = (vals[l - 1], vals[l], vals[l + 1]);
     let den = a - 2.0 * b + c;
     let period = l as f32 + if den.abs() > 1e-9 { (0.5 * (a - c) / den).clamp(-0.5, 0.5) } else { 0.0 };
-    let t = &mut s.tempo;
     let confidence = vals[l].clamp(0.0, 1.0);
-    if t.period == 0.0 || (period / t.period - 1.0).abs() < 0.04 {
-        // Same tempo: refine smoothly.
-        t.period = if t.period == 0.0 { period } else { t.period + (period - t.period) * 0.3 };
-    } else if confidence > t.confidence * 0.8 {
-        // A different tempo that's at least as convincing: switch.
-        t.period = period;
+    let prior_score = |period: f32| -> f32 {
+        let lag = period.round() as usize;
+        if lag < lag_min.max(2) || lag > lag_max {
+            return 0.0;
+        }
+        let bpm = 60.0 * hr / period;
+        vals[lag] * (-0.5 * ((bpm / 120.0).log2() / 0.9).powi(2)).exp()
+    };
+    let near = |a: f32, b: f32, tol: f32| (a / b - 1.0).abs() < tol;
+    let t = &mut s.tempo;
+    if !t.locked {
+        // First lock: the same tempo has to win a few checks in a row.
+        if t.candidate > 0.0 && near(period, t.candidate, 0.04) {
+            t.streak += 1;
+        } else {
+            t.candidate = period;
+            t.streak = 1;
+        }
+        if t.streak >= 3 && confidence > 0.1 {
+            t.period = period;
+            t.locked = true;
+            t.streak = 0;
+        } else if t.period == 0.0 {
+            t.period = period; // provisional, so the beat display has something
+        }
+    } else if near(period, t.period, 0.04) {
+        // Same tempo: follow small drifts.
+        t.period += (period - t.period) * 0.2;
+        t.streak = 0;
+    } else {
+        // A challenger must beat the committed tempo clearly, for a while. Half/double/
+        // triplet relationships are the usual mistakes, so they need even more proof.
+        let ratio = period / t.period;
+        let related = [2.0, 0.5, 1.5, 2.0 / 3.0, 3.0, 1.0 / 3.0].iter().any(|r| near(ratio, *r, 0.05));
+        let (margin, needed) = if related { (1.5, 10) } else { (1.2, 5) };
+        if best.0 > prior_score(t.period) * margin {
+            if near(period, t.candidate, 0.04) {
+                t.streak += 1;
+            } else {
+                t.candidate = period;
+                t.streak = 1;
+            }
+            if t.streak >= needed {
+                t.period = period;
+                t.streak = 0;
+            }
+        } else {
+            t.streak = t.streak.saturating_sub(1);
+        }
     }
     t.confidence += (confidence - t.confidence) * 0.3;
     t.bpm = 60.0 * hr / t.period;

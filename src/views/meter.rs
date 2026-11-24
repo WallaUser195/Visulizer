@@ -21,8 +21,12 @@ pub struct Meter {
     pub ballistics: Ballistics,
     /// PPM integration time.
     pub ppm_attack_ms: f32,
-    /// Bottom of the scale.
+    /// Span of the scale below its top.
     pub range_db: f32,
+    /// Top of the scale (dBFS). Raise it to give loud songs headroom; scroll over the meter.
+    pub ceiling_db: f32,
+    /// Raise the top for loud songs (and lower it for quiet ones) using the global auto gain.
+    pub auto_ceiling: bool,
     /// How fast the bar falls.
     pub release_db_per_s: f32,
     pub hold_secs: f32,
@@ -44,6 +48,8 @@ impl Default for Meter {
             ballistics: Ballistics::Digital,
             ppm_attack_ms: 5.0,
             range_db: -60.0,
+            ceiling_db: 0.0,
+            auto_ceiling: false,
             release_db_per_s: 24.0,
             hold_secs: 1.5,
             rms_window_ms: 300.0,
@@ -79,7 +85,8 @@ impl Meter {
     fn update(&mut self, ui: &Ui, cx: &ViewCtx) {
         let now = ui.input(|i| i.time);
         let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
-        let floor = self.range_db - 1.0;
+        // Internal floor, well below any scale bottom.
+        let floor = -120.0;
         let rt = &mut self.rt;
         if !rt.started {
             *rt = Runtime { started: true, peak_db: [floor; 2], rms_db: [floor; 2], hold_db: [floor; 2], ..Default::default() };
@@ -149,6 +156,13 @@ impl Meter {
     pub fn ui(&mut self, ui: &mut Ui, cx: &ViewCtx) -> Response {
         self.update(ui, cx);
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        // Scroll: move the top of the scale (1 dB per notch, Shift: 0.1 dB).
+        let (steps, fine) = super::wheel_steps(ui, &resp);
+        if steps != 0.0 {
+            self.ceiling_db = (self.ceiling_db + steps * if fine { 0.1 } else { 1.0 }).clamp(-24.0, 24.0);
+        }
+        let top = self.ceiling_db - if self.auto_ceiling { cx.auto_gain_db } else { 0.0 };
+        let bottom = top + self.range_db;
         if resp.clicked() {
             self.rt.clip = [false; 2]; // click to reset clip lights
         }
@@ -182,7 +196,7 @@ impl Meter {
             return resp;
         }
 
-        let to_t = |d: f32| ((d - self.range_db) / -self.range_db).clamp(0.0, 1.0);
+        let to_t = |d: f32| ((d - bottom) / (top - bottom)).clamp(0.0, 1.0);
         // Level range excludes the clip light at the far end.
         let level_rect = if h {
             Rect::from_min_max(bars_rect.min, pos2(bars_rect.right() - clip_w - 2.0, bars_rect.bottom()))
@@ -212,7 +226,7 @@ impl Meter {
                 gradient_bar(&painter, r, h, to_t(self.rt.rms_db[i]), &m.gradient, 1.0);
             }
             // Peak hold line.
-            if self.rt.hold_db[i] > self.range_db {
+            if self.rt.hold_db[i] > bottom {
                 let p = along_pos(r, to_t(self.rt.hold_db[i]));
                 let stroke = Stroke::new(2.0, m.peak_hold.c32());
                 if h {
@@ -232,7 +246,7 @@ impl Meter {
 
             if self.show_readout {
                 let v = self.rt.hold_db[i];
-                let text = if v <= self.range_db { "-inf".to_string() } else { format!("{v:.1}") };
+                let text = if v <= bottom { "-inf".to_string() } else { format!("{v:.1}") };
                 let pos = if h {
                     pos2(readout_rect.right(), r.center().y)
                 } else {
@@ -246,8 +260,9 @@ impl Meter {
 
         if self.show_scale && self.scale_step_db > 0.5 {
             let grid = Stroke::new(theme.style.line_width, theme.colors.grid.c32());
-            let mut d = 0.0;
-            while d >= self.range_db - 0.01 {
+            // Labels stay in true dBFS; they just move when the top moves.
+            let mut d = (top / self.scale_step_db).floor() * self.scale_step_db;
+            while d >= bottom - 0.01 {
                 let p = along_pos(level_rect, to_t(d));
                 let label = format!("{}", d as i32);
                 if h {
@@ -269,6 +284,10 @@ impl Meter {
         ui.add_enabled_ui(self.ballistics == Ballistics::Ppm, |ui| {
             slider(ui, "  Integration", &mut self.ppm_attack_ms, 0.5..=50.0, " ms", 0.5);
         });
+        slider(ui, "Top of scale", &mut self.ceiling_db, -24.0..=24.0, " dB", 1.0)
+            .on_hover_text("Raise above 0 so loud songs don't sit pinned at the top. Scroll over the meter to change it.");
+        ui.checkbox(&mut self.auto_ceiling, "Auto (follow song loudness)")
+            .on_hover_text("Loud songs raise the top, quiet ones lower it (Settings → Auto gain).");
         slider(ui, "Range", &mut self.range_db, -96.0..=-12.0, " dB", 6.0);
         slider(ui, "Release", &mut self.release_db_per_s, 2.0..=120.0, " dB/s", 2.0);
         slider(ui, "Peak hold", &mut self.hold_secs, 0.0..=10.0, " s", 0.5);

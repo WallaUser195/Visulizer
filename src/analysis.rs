@@ -147,6 +147,11 @@ pub struct AnalysisShared {
     pub loudness_ctl: LoudnessControl,
     /// Onsets, drums, tempo, chroma, key, pitch.
     pub music: crate::music::MusicShared,
+    /// Set by the now-playing watcher when the song changes; handled by the analysis thread.
+    pub track_change: Option<crate::nowplaying::Track>,
+    /// Remembered loudness of the current song (from the track cache), used by auto gain
+    /// until enough of the song has been measured.
+    pub lufs_hint: Option<f32>,
     ring: Vec<Block>,
     raw: Vec<[f32; 2]>,
 }
@@ -163,6 +168,8 @@ impl AnalysisShared {
             loudness: Loudness::default(),
             loudness_ctl: LoudnessControl::default(),
             music: Default::default(),
+            track_change: None,
+            lufs_hint: None,
             ring: Vec::new(),
             raw: vec![[0.0; 2]; RAW_FRAMES],
         }
@@ -382,7 +389,13 @@ impl LoudnessMeter {
         // Holds its value through silence so pauses don't pump the visuals up.
         let (integrated, since) = (l.integrated, l.since_reset);
         let cfg = s.auto_gain_cfg.clone();
-        let basis = if cfg.follow_short_term || since < 6.0 || integrated <= LUFS_FLOOR + 1.0 { short_term } else { integrated };
+        let early = since < 20.0 || integrated <= LUFS_FLOOR + 1.0;
+        let basis = match (cfg.follow_short_term, early, s.lufs_hint) {
+            (true, _, _) => short_term,
+            (false, true, Some(hint)) => hint, // remembered from last time this song played
+            (false, true, None) if since < 6.0 || integrated <= LUFS_FLOOR + 1.0 => short_term,
+            _ => integrated,
+        };
         if momentary > -50.0 && basis > LUFS_FLOOR + 1.0 {
             let want = (cfg.target_lufs - basis).clamp(-cfg.max_db, cfg.max_db);
             let k = 1.0 - (-(dt as f32) / cfg.speed_secs.max(0.1)).exp();
@@ -400,6 +413,48 @@ impl LoudnessMeter {
     }
 }
 
+/// Song changed: remember what we learned about the previous song, then start fresh (or from
+/// what we remember about the new one).
+fn on_track_change(
+    shared: &Mutex<AnalysisShared>,
+    cache: &mut crate::trackcache::TrackCache,
+    previous: Option<&crate::nowplaying::Track>,
+    next: &crate::nowplaying::Track,
+    music: Option<&mut crate::music::MusicAnalyzer>,
+) {
+    let mut s = shared.lock();
+    if let Some(prev) = previous {
+        let l = &s.loudness;
+        let t = &s.music.tempo;
+        let stats = crate::trackcache::TrackStats {
+            title: prev.title.clone(),
+            artist: prev.artist.clone(),
+            bpm: (t.locked && t.confidence > 0.25).then_some(t.bpm),
+            tempo_confidence: t.confidence,
+            key_tonic: s.music.key.filter(|k| k.confidence > 0.1).map(|k| k.tonic),
+            key_minor: s.music.key.is_some_and(|k| k.minor),
+            key_confidence: s.music.key.map_or(0.0, |k| k.confidence),
+            lufs: (l.since_reset > 30.0 && l.integrated > LUFS_FLOOR + 1.0).then_some(l.integrated),
+            listened_secs: l.since_reset as f32,
+        };
+        cache.record(&prev.id, stats);
+        cache.save();
+    }
+    let seed = cache.get(&next.id).cloned();
+    s.loudness_ctl.reset_requested = true;
+    s.lufs_hint = seed.as_ref().and_then(|st| st.lufs);
+    if let Some(lufs) = s.lufs_hint {
+        let cfg = &s.auto_gain_cfg;
+        s.auto_gain_db = (cfg.target_lufs - lufs).clamp(-cfg.max_db, cfg.max_db);
+    }
+    if let Some(m) = music {
+        m.reset_song(&mut s.music, seed.as_ref());
+    }
+    if seed.is_some() {
+        log::info!("remembered: {} — {:?}", next.title, seed);
+    }
+}
+
 fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
     let mut input: Option<(rtrb::Consumer<f32>, Arc<AtomicU32>)> = None;
     let mut acc = Accum::new();
@@ -408,6 +463,8 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
     let mut carry: Option<f32> = None;
     let mut loud: Option<LoudnessMeter> = None;
     let mut music: Option<crate::music::MusicAnalyzer> = None;
+    let mut cache = crate::trackcache::TrackCache::load();
+    let mut current_track: Option<crate::nowplaying::Track> = None;
 
     loop {
         while let Ok(msg) = rx.try_recv() {
@@ -419,6 +476,12 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
                 }
                 AnalysisMsg::Quit => return,
             }
+        }
+
+        let change = shared.lock().track_change.take();
+        if let Some(track) = change {
+            on_track_change(&shared, &mut cache, current_track.as_ref(), &track, music.as_mut());
+            current_track = Some(track);
         }
 
         if let Some((consumer, rate)) = &mut input {

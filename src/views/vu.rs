@@ -18,6 +18,8 @@ pub enum Dials {
 pub struct Vu {
     /// Level (dBFS RMS) that reads 0 VU.
     pub reference_dbfs: f32,
+    /// Shift the reference with the global auto gain so loud songs don't pin the needles.
+    pub auto_gain: bool,
     pub dials: Dials,
     /// Needle rise time to 99%.
     pub response_ms: f32,
@@ -29,7 +31,7 @@ pub struct Vu {
 
 impl Default for Vu {
     fn default() -> Self {
-        Vu { reference_dbfs: -18.0, dials: Dials::Stereo, response_ms: 300.0, damping: 0.81, rt: Runtime::default() }
+        Vu { reference_dbfs: -18.0, auto_gain: true, dials: Dials::Stereo, response_ms: 300.0, damping: 0.81, rt: Runtime::default() }
     }
 }
 
@@ -69,7 +71,8 @@ impl Vu {
 
     fn update(&mut self, ui: &Ui, cx: &ViewCtx) {
         let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
-        let reference = 10f32.powf(self.reference_dbfs / 20.0);
+        let auto = if self.auto_gain { cx.auto_gain_db } else { 0.0 };
+        let reference = 10f32.powf((self.reference_dbfs - auto) / 20.0);
         let chans = if self.dials == Dials::Stereo { [CH_L, CH_R] } else { [CH_MID, CH_MID] };
         let (drives, block_dt): (Vec<[f32; 2]>, f32) = {
             let a = cx.analysis.lock();
@@ -101,6 +104,11 @@ impl Vu {
     pub fn ui(&mut self, ui: &mut Ui, cx: &ViewCtx) -> Response {
         self.update(ui, cx);
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        // Scroll: move 0 VU (1 dB per notch, Shift: 0.1 dB).
+        let (steps, fine) = super::wheel_steps(ui, &resp);
+        if steps != 0.0 {
+            self.reference_dbfs = (self.reference_dbfs + steps * if fine { 0.1 } else { 1.0 }).clamp(-40.0, 0.0);
+        }
         let theme = cx.theme;
         let painter = ui.painter_at(rect);
         let area = egui::Rect::from_min_max(pos2(rect.left(), rect.top() + GRIP_CLEARANCE), rect.max).shrink(4.0);
@@ -173,7 +181,8 @@ impl Vu {
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("VU meter");
         slider(ui, "0 VU =", &mut self.reference_dbfs, -30.0..=0.0, " dBFS", 1.0)
-            .on_hover_text("Level that reads 0 VU. −18 dBFS is the common digital reference; raise it for loud masters.");
+            .on_hover_text("Level that reads 0 VU. −18 dBFS is the common digital reference; raise it for loud masters. Scroll over the meter to change it.");
+        ui.checkbox(&mut self.auto_gain, "Auto gain").on_hover_text("Follow the song's loudness (Settings in the top bar).");
         choice(ui, "Dials", &mut self.dials, &[(Dials::Stereo, "Stereo (L / R)"), (Dials::Mono, "Mono")]);
         slider(ui, "Response", &mut self.response_ms, 50.0..=1000.0, " ms", 25.0);
         slider(ui, "Damping", &mut self.damping, 0.4..=1.5, "", 0.05);

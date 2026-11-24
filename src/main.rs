@@ -5,8 +5,10 @@ mod config;
 mod gpu;
 mod layout;
 mod music;
+mod nowplaying;
 mod presets;
 mod theme;
+mod trackcache;
 mod views;
 
 fn main() -> eframe::Result {

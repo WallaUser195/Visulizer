@@ -22,9 +22,18 @@ pub struct VizApp {
     new_preset_name: String,
     preset_with_theme: bool,
     audio: AudioHandle,
+    nowplaying: crate::nowplaying::Watcher,
     analysis: Analysis,
     saved: (String, String),
     last_save_check: f64,
+}
+
+/// Which MPRIS player to follow for a source: the app itself, or Spotify otherwise.
+fn mpris_hint(source: &SourceSel) -> String {
+    match source {
+        SourceSel::App { name } => name.to_lowercase(),
+        _ => "spotify".into(),
+    }
 }
 
 fn default_layout() -> Layout {
@@ -134,6 +143,13 @@ impl VizApp {
         let audio = AudioHandle::start(config.source.clone(), analysis.tx.clone(), move || ctx.request_repaint());
 
         let mut config = config;
+        let nowplaying = {
+            let shared = analysis.shared.clone();
+            crate::nowplaying::Watcher::start(mpris_hint(&config.source), move |t| {
+                shared.lock().track_change = Some(t.clone());
+            })
+        };
+
         let layout = config::load_layout().unwrap_or_else(|| {
             // First run (or unreadable layout): start on the "Main" preset.
             if config.preset.is_none() && presets.names.iter().any(|n| n == "Main") {
@@ -155,6 +171,7 @@ impl VizApp {
             new_preset_name: String::new(),
             preset_with_theme: false,
             audio,
+            nowplaying,
             analysis,
             saved,
             last_save_check: 0.0,
@@ -262,6 +279,7 @@ impl VizApp {
         });
         if sel != self.config.source {
             self.audio.select(sel.clone());
+            *self.nowplaying.hint.lock() = mpris_hint(&sel);
             self.config.source = sel;
         }
 
@@ -276,6 +294,14 @@ impl VizApp {
         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
         ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
         ui.label(RichText::new(text).color(colors.text_dim.c32()));
+        let np = self.nowplaying.shared.lock().clone();
+        if let Some(t) = np.track {
+            let mut s = format!("{} · {}", t.title, t.artist);
+            if s.chars().count() > 48 {
+                s = s.chars().take(47).collect::<String>() + "…";
+            }
+            ui.label(RichText::new(s).color(colors.text.c32())).on_hover_text(format!("{}\n{}", t.title, t.artist));
+        }
     }
 
     fn preset_picker(&mut self, ui: &mut egui::Ui) {
