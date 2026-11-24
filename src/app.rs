@@ -57,30 +57,63 @@ fn default_presets() -> Vec<(&'static str, Preset)> {
     );
     // Every view, for checking that everything works.
     let column3 = |a, b, c| split(Axis::Column, 0.333, a, split(Axis::Column, 0.5, b, c));
+    let column4 = |a, b, c, d| split(Axis::Column, 0.5, split(Axis::Column, 0.5, a, b), split(Axis::Column, 0.5, c, d));
     let debug = split(
         Axis::Row,
-        0.4,
-        column3(
-            leaf(1, View::Waveform(Default::default())),
-            leaf(2, View::Spectrum(Default::default())),
-            leaf(3, View::Spectrogram(Default::default())),
+        0.5,
+        split(
+            Axis::Row,
+            0.5,
+            column3(
+                leaf(1, View::Waveform(Default::default())),
+                leaf(2, View::Spectrum(Default::default())),
+                leaf(3, View::Spectrogram(Default::default())),
+            ),
+            column3(
+                leaf(4, View::Scope(Default::default())),
+                leaf(5, View::Vectorscope(Default::default())),
+                leaf(6, View::Piano(Default::default())),
+            ),
         ),
         split(
             Axis::Row,
             0.5,
-            split(Axis::Column, 0.5, leaf(4, View::Scope(Default::default())), leaf(5, View::Vectorscope(Default::default()))),
             column3(
-                leaf(6, View::Meter(Default::default())),
-                leaf(7, View::Vu(Default::default())),
-                leaf(8, View::Loudness(Default::default())),
+                leaf(7, View::Meter(Default::default())),
+                leaf(8, View::Vu(Default::default())),
+                leaf(9, View::Loudness(Default::default())),
+            ),
+            column4(
+                leaf(10, View::Chroma(Default::default())),
+                leaf(11, View::Pitch(Default::default())),
+                leaf(12, View::Beat(Default::default())),
+                leaf(13, View::Drums(Default::default())),
             ),
         ),
+    );
+    // The musical views together, piano along the bottom.
+    let musical = split(
+        Axis::Column,
+        0.74,
+        split(
+            Axis::Row,
+            0.5,
+            split(Axis::Column, 0.55, leaf(1, View::Spectrogram(Default::default())), leaf(2, View::Pitch(Default::default()))),
+            split(
+                Axis::Row,
+                0.5,
+                split(Axis::Column, 0.55, leaf(3, View::Chroma(Default::default())), leaf(4, View::Beat(Default::default()))),
+                leaf(5, View::Drums(Default::default())),
+            ),
+        ),
+        leaf(6, View::Piano(Default::default())),
     );
     vec![
         ("Main", Preset { layout: default_layout(), theme: None }),
         ("Minimal", Preset { layout: Layout::single(View::Waveform(minimal)), theme: None }),
         ("Studio", Preset { layout: Layout { root: Some(*studio), floating: vec![] }, theme: None }),
         ("Debug", Preset { layout: Layout { root: Some(*debug), floating: vec![] }, theme: None }),
+        ("Musical", Preset { layout: Layout { root: Some(*musical), floating: vec![] }, theme: None }),
     ]
 }
 

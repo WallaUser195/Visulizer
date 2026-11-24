@@ -30,6 +30,15 @@ Waveform · Spectrum (line / fill / octave bars, optional note colors) · Spectr
 Oscilloscope (bass-locked trigger) · Vectorscope + correlation · Peak meter (digital / PPM) ·
 VU meter (analog needles) · Loudness (EBU R128: momentary, short-term, integrated, LRA, true peak).
 
+Musical views: **Piano** (spectrum on a keyboard, keys lit in note colors) · **Chroma & key**
+(circle of fifths / bars / history, detected key) · **Pitch** (piano-roll pitch trace + tuner) ·
+**Beat & tempo** (BPM, beat pulse, bar position) · **Drums** (kick / snare / hi-hat lanes, or a
+falling "highway"). The oscilloscope's **Pitch lock** trigger freezes sustained notes in place.
+
+Musical analysis is approximate: tempo needs a few seconds to lock on, the bar's first beat is a
+guess, pitch follows the most periodic sound (often bass or vocal), and drum lanes can mistake
+bass notes for kicks and vocals for snares on dense mixes (per-drum sensitivity in its settings).
+
 Every view's settings include **Glow** (strength comes from the theme) and **Trails** (phosphor
 persistence; the theme's `trail_scale` multiplies it).
 
@@ -43,7 +52,7 @@ Switch to "Everything" for a classic spectrogram. Frequency axes default to **Me
 piano-like equal octaves.
 
 Default presets (alphabetical = hotkey order): **Debug** (every view), **Main** (waveform + meter),
-**Minimal**, **Studio** (analysis views). New default presets are added once; deleting one sticks.
+**Minimal**, **Musical** (the musical views), **Studio** (analysis views). New default presets are added once; deleting one sticks.
 
 ## Files (`~/.config/visualizer/`)
 

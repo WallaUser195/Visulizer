@@ -59,6 +59,16 @@ short_term = "#ff4fd8"
 integrated = "#ffb347"
 target     = "#7b5cff"
 
+
+[piano]
+white = "#d9c8f2"
+black = "#1f1036"
+
+[drums]
+kick  = "#ff4fd8"
+snare = "#ffb347"
+hat   = "#00e5ff"
+
 [fx]
 glow        = 0.9
 glow_radius = 10.0

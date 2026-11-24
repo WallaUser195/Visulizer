@@ -5,9 +5,14 @@
 //! - Colors and visual styling come from the theme, never literals.
 //! - Every behavioral number is a setting, shown in the view's settings menu.
 
+pub mod beat;
+pub mod chroma;
+pub mod drums;
 pub mod fft;
 pub mod loudness;
 pub mod meter;
+pub mod piano;
+pub mod pitch;
 pub mod scope;
 pub mod spectrogram;
 pub mod spectrum;
@@ -33,6 +38,11 @@ pub enum View {
     Vectorscope(vectorscope::Vectorscope),
     Vu(vu::Vu),
     Loudness(loudness::LoudnessView),
+    Piano(piano::Piano),
+    Chroma(chroma::Chroma),
+    Pitch(pitch::PitchView),
+    Beat(beat::Beat),
+    Drums(drums::Drums),
 }
 
 /// Space at the top of a module kept clear of important content, so the module's grip
@@ -70,6 +80,11 @@ pub const KINDS: &[(&str, fn() -> View)] = &[
     ("Peak meter", || View::Meter(Default::default())),
     ("VU meter", || View::Vu(Default::default())),
     ("Loudness", || View::Loudness(Default::default())),
+    ("Piano", || View::Piano(Default::default())),
+    ("Chroma & key", || View::Chroma(Default::default())),
+    ("Pitch", || View::Pitch(Default::default())),
+    ("Beat & tempo", || View::Beat(Default::default())),
+    ("Drums", || View::Drums(Default::default())),
 ];
 
 impl View {
@@ -83,6 +98,11 @@ impl View {
             View::Vectorscope(_) => "Vectorscope",
             View::Vu(_) => "VU meter",
             View::Loudness(_) => "Loudness",
+            View::Piano(_) => "Piano",
+            View::Chroma(_) => "Chroma & key",
+            View::Pitch(_) => "Pitch",
+            View::Beat(_) => "Beat & tempo",
+            View::Drums(_) => "Drums",
         }
     }
 
@@ -97,6 +117,11 @@ impl View {
             View::Vectorscope(v) => v.ui(ui, cx, id),
             View::Vu(v) => v.ui(ui, cx),
             View::Loudness(v) => v.ui(ui, cx),
+            View::Piano(v) => v.ui(ui, cx, id),
+            View::Chroma(v) => v.ui(ui, cx, id),
+            View::Pitch(v) => v.ui(ui, cx, id),
+            View::Beat(v) => v.ui(ui, cx),
+            View::Drums(v) => v.ui(ui, cx, id),
         };
         resp.context_menu(|ui| self.settings_ui(ui));
     }
@@ -112,6 +137,11 @@ impl View {
             View::Vectorscope(v) => v.settings_ui(ui),
             View::Vu(v) => v.settings_ui(ui),
             View::Loudness(v) => v.settings_ui(ui),
+            View::Piano(v) => v.settings_ui(ui),
+            View::Chroma(v) => v.settings_ui(ui),
+            View::Pitch(v) => v.settings_ui(ui),
+            View::Beat(v) => v.settings_ui(ui),
+            View::Drums(v) => v.settings_ui(ui),
         }
     }
 }
@@ -374,4 +404,23 @@ pub fn freq_grid(
             }
         }
     }
+}
+
+// ---- Music helpers -----------------------------------------------------------------------
+
+pub fn midi_to_hz(m: f32) -> f32 {
+    440.0 * 2f32.powf((m - 69.0) / 12.0)
+}
+
+pub fn hz_to_midi(f: f32) -> f32 {
+    69.0 + 12.0 * (f.max(1.0) / 440.0).log2()
+}
+
+/// "A4", "C#3", …
+pub fn note_name(midi: i32) -> String {
+    format!("{}{}", crate::music::PITCH_CLASSES[midi.rem_euclid(12) as usize], midi.div_euclid(12) - 1)
+}
+
+pub fn is_black_key(midi: i32) -> bool {
+    matches!(midi.rem_euclid(12), 1 | 3 | 6 | 8 | 10)
 }

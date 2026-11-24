@@ -145,6 +145,8 @@ pub struct AnalysisShared {
     pub generation: u64,
     pub loudness: Loudness,
     pub loudness_ctl: LoudnessControl,
+    /// Onsets, drums, tempo, chroma, key, pitch.
+    pub music: crate::music::MusicShared,
     ring: Vec<Block>,
     raw: Vec<[f32; 2]>,
 }
@@ -160,6 +162,7 @@ impl AnalysisShared {
             generation: 0,
             loudness: Loudness::default(),
             loudness_ctl: LoudnessControl::default(),
+            music: Default::default(),
             ring: Vec::new(),
             raw: vec![[0.0; 2]; RAW_FRAMES],
         }
@@ -404,6 +407,7 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
     let mut frames: Vec<[f32; 2]> = Vec::with_capacity(1 << 16);
     let mut carry: Option<f32> = None;
     let mut loud: Option<LoudnessMeter> = None;
+    let mut music: Option<crate::music::MusicAnalyzer> = None;
 
     loop {
         while let Ok(msg) = rx.try_recv() {
@@ -430,6 +434,7 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
                         shared.lock().reset(rate);
                         acc = Accum::new();
                         loud = LoudnessMeter::new(rate);
+                        music = Some(crate::music::MusicAnalyzer::new(rate, 0, &mut shared.lock().music));
                     }
                     let (a, b) = chunk.as_slices();
                     for &v in a.iter().chain(b.iter()) {
@@ -454,6 +459,9 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
                         }
                         if let Some(l) = &mut loud {
                             l.feed(frames.as_flattened(), &shared);
+                        }
+                        if let Some(m) = &mut music {
+                            m.feed(&frames, &mut |f: &mut dyn FnMut(&mut crate::music::MusicShared)| f(&mut shared.lock().music));
                         }
                         frames.clear();
                     }

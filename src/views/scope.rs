@@ -13,6 +13,9 @@ pub enum Trigger {
     Off,
     /// Align to the most recent rising crossing of the trigger level.
     Rising,
+    /// Show a whole number of periods of the detected pitch and trigger on it: sustained
+    /// notes stand perfectly still.
+    Pitch,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -25,6 +28,8 @@ pub struct Scope {
     /// The trigger looks at a low-passed copy of the signal; lower = locks to bass notes.
     pub trigger_filter_hz: f32,
     pub gain_db: f32,
+    /// Periods shown in pitch-lock mode.
+    pub pitch_periods: f32,
     pub auto_gain: bool,
     pub show_grid: bool,
     pub fx: FxSettings,
@@ -41,6 +46,7 @@ impl Default for Scope {
             trigger_level: 0.0,
             trigger_filter_hz: 250.0,
             gain_db: 0.0,
+            pitch_periods: 2.0,
             auto_gain: true,
             show_grid: true,
             fx: FxSettings::with_trails(0.06),
@@ -57,14 +63,21 @@ struct Runtime {
 }
 
 impl Scope {
+    fn window_frames(&self, rate: u32, pitch_hz: Option<f32>) -> usize {
+        match pitch_hz {
+            Some(f) => (self.pitch_periods.max(1.0) * rate as f32 / f) as usize,
+            None => (self.window_ms / 1000.0 * rate as f32) as usize,
+        }
+    }
+
     /// Index into `frames` where the display window starts.
-    fn find_trigger(&mut self, n: usize, rate: u32) -> usize {
+    fn find_trigger(&mut self, n: usize, rate: u32, filter_hz: f32) -> usize {
         let frames = &self.rt.frames;
         let latest = frames.len().saturating_sub(n);
         if self.trigger == Trigger::Off || latest < 2 {
             return latest;
         }
-        let a = 1.0 - (-2.0 * std::f32::consts::PI * self.trigger_filter_hz / rate as f32).exp();
+        let a = 1.0 - (-2.0 * std::f32::consts::PI * filter_hz / rate as f32).exp();
         let f = &mut self.rt.filtered;
         f.clear();
         let mut y = frames.first().map_or(0.0, |fr| self.channel.sample(*fr, 0));
@@ -104,10 +117,16 @@ impl Scope {
             self.rt.gain_shown_at = now;
         }
 
+        // Pitch lock: latest confident pitch from the analysis, if any.
+        let mut pitch_hz = None;
         let rate = {
             let a = cx.analysis.lock();
+            if self.trigger == Trigger::Pitch {
+                let recent = (0.2 * a.music.hop_rate) as usize;
+                pitch_hz = a.music.pitch.iter().rev().take(recent).find(|p| p.f0 > 0.0 && p.confidence > 0.6).map(|p| p.f0);
+            }
             if a.rate > 0 {
-                let n = (self.window_ms / 1000.0 * a.rate as f32) as usize;
+                let n = self.window_frames(a.rate, pitch_hz);
                 // Search back up to one window or 50 ms (one period of 20 Hz) for a trigger.
                 let search = n.max(a.rate as usize / 20);
                 self.rt.frames.clear();
@@ -129,8 +148,9 @@ impl Scope {
 
         let mut layers = Vec::new();
         if rate > 0 && !self.rt.frames.is_empty() {
-            let n = ((self.window_ms / 1000.0 * rate as f32) as usize).clamp(2, self.rt.frames.len());
-            let start = self.find_trigger(n, rate);
+            let n = self.window_frames(rate, pitch_hz).clamp(2, self.rt.frames.len());
+            let filter = pitch_hz.map_or(self.trigger_filter_hz, |f| f * 1.5);
+            let start = self.find_trigger(n, rate, filter);
             let gain = 10f32.powf((self.gain_db + if self.auto_gain { cx.auto_gain_db } else { 0.0 }) / 20.0);
             let window = &self.rt.frames[start..(start + n).min(self.rt.frames.len())];
             let cols = size[0] as usize;
@@ -179,7 +199,11 @@ impl Scope {
         let since = (now - self.rt.gain_shown_at) as f32;
         let font = egui::FontId::proportional(theme.style.font_size * 0.75);
         let dim = theme.colors.text_dim.c32();
-        ui.painter().text(rect.left_bottom() + egui::vec2(4.0, -3.0), egui::Align2::LEFT_BOTTOM, format!("{:.0} ms", self.window_ms), font.clone(), dim);
+        let label = match pitch_hz {
+            Some(f) => format!("{} · {:.0} periods", super::note_name(super::hz_to_midi(f).round() as i32), self.pitch_periods),
+            None => format!("{:.0} ms", self.window_ms),
+        };
+        ui.painter().text(rect.left_bottom() + egui::vec2(4.0, -3.0), egui::Align2::LEFT_BOTTOM, label, font.clone(), dim);
         if resp.hovered() || since < 1.5 {
             ui.painter().text(
                 rect.right_top() + egui::vec2(-6.0, 4.0),
@@ -198,8 +222,16 @@ impl Scope {
         slider(ui, "Gain", &mut self.gain_db, -30.0..=40.0, " dB", 1.0);
         self.channel.choice(ui, true);
         ui.checkbox(&mut self.auto_gain, "Auto gain").on_hover_text("Follow the song's loudness (Settings in the top bar).");
-        choice(ui, "Trigger", &mut self.trigger, &[(Trigger::Rising, "Rising edge"), (Trigger::Off, "Off (free-running)")]);
-        ui.add_enabled_ui(self.trigger == Trigger::Rising, |ui| {
+        choice(
+            ui,
+            "Trigger",
+            &mut self.trigger,
+            &[(Trigger::Rising, "Rising edge"), (Trigger::Pitch, "Pitch lock"), (Trigger::Off, "Off (free-running)")],
+        );
+        if self.trigger == Trigger::Pitch {
+            slider(ui, "  Periods", &mut self.pitch_periods, 1.0..=8.0, "", 1.0);
+        }
+        ui.add_enabled_ui(self.trigger != Trigger::Off, |ui| {
             slider(ui, "  Level", &mut self.trigger_level, -0.5..=0.5, "", 0.01);
             slider(ui, "  Trigger filter", &mut self.trigger_filter_hz, 20.0..=5000.0, " Hz", 10.0);
         });

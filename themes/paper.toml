@@ -60,5 +60,15 @@ short_term = "#2b2a28"
 integrated = "#c0392b"
 target     = "#b7791f"
 
+
+[piano]
+white = "#fbf9f4"
+black = "#2b2a28"
+
+[drums]
+kick  = "#c0392b"
+snare = "#b7791f"
+hat   = "#2c5f8a"
+
 [fx]
 glow = 0.0

@@ -97,6 +97,23 @@ short_term = "#bb9af7"
 integrated = "#9ece6a"
 target     = "#e0af68"
 
+[piano]
+# Unlit keys; lit keys blend toward their note color (see `notes`).
+white = "#c8d3e0"
+black = "#1c2433"
+glow  = 1.2
+
+[pitch]
+# Pitch trace (colored by note).
+line_width = 3.0
+glow       = 1.3
+
+[drums]
+kick  = "#f7768e"
+snare = "#e0af68"
+hat   = "#7dcfff"
+glow  = 1.3
+
 [fx]
 # Glow: a soft bloom around bright drawing. Each view kind above has its own `glow` multiplier,
 # and each module can scale or disable it in its settings.

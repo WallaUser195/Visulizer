@@ -239,6 +239,9 @@ pub struct Theme {
     pub meter: MeterTheme,
     pub vu: VuTheme,
     pub loudness: LoudnessTheme,
+    pub piano: PianoTheme,
+    pub pitch: PitchTheme,
+    pub drums: DrumsTheme,
     pub fx: Fx,
 }
 
@@ -350,6 +353,31 @@ pub struct LoudnessTheme {
     pub short_term: Color,
     pub integrated: Color,
     pub target: Color,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PianoTheme {
+    /// Unlit key colors; lit keys blend toward their note color.
+    pub white: Color,
+    pub black: Color,
+    pub glow: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PitchTheme {
+    pub line_width: f32,
+    pub glow: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DrumsTheme {
+    pub kick: Color,
+    pub snare: Color,
+    pub hat: Color,
+    pub glow: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

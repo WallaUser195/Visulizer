@@ -109,12 +109,23 @@ Notes from Phase 1:
 - Later: identify a song's level/character up front (MPRIS track change + loudness) to switch
   settings or presets automatically.
 
-### Phase 2 — Musical DSP
-- [ ] Constant-Q spectrum with piano keyboard overlay (2–3)
-- [ ] Chromagram (2), key detection (2–3)
-- [ ] Onset detection (2), tempo + beat grid (3–4)
-- [ ] pYIN monophonic pitch trace, plus a pitch-locked oscilloscope (2–3)
-- [ ] Drums level 1: band-split onsets → kick/snare/hat lanes (2–3)
+### Phase 2 — Musical DSP ✅
+- [x] Piano view: FFT folded onto keys (16384-pt for bass), strongest-notes filter, note colors
+- [x] Chroma (spectral-peak based) with circle-of-fifths / bars / history; key detection
+      (Krumhansl–Kessler on ~20 s weighted chroma)
+- [x] Onset detection (log spectral flux); tempo by onset autocorrelation with a 120 BPM prior;
+      beat clock phase-corrected toward onsets; Beat view
+- [x] YIN pitch (÷4 downsampled, 55–1000 Hz) with confidence; Pitch view (piano roll + tuner);
+      oscilloscope pitch-lock trigger
+- [x] Drums level 1: band-split flux (kick 35–130 Hz, snare 1–5 kHz, hat 7–16 kHz), adaptive
+      thresholds, per-drum sensitivity; Drums view (lanes or highway)
+
+Notes from Phase 2:
+- `music.rs` runs per 512-frame hop on the analysis thread and keeps 30 s of per-hop history.
+- Tests: 220 Hz → A / 220 Hz; synthetic 128 BPM kick loop → 128 BPM and the right kick count.
+- Synthetic 120 BPM song: tempo 120 (91%), key "C major" for Am–F–C–G (relative major), kicks
+  on every beat, snare mostly on 2 and 4 with some false hits.
+- Known limits: downbeat is a guess; pitch is monophonic; snare lane catches vocals/guitars.
 
 ### Phase 3 — ML + insert mode (consider Fable 5.2 here)
 - [ ] Insert mode with lookahead delay (3–4)
