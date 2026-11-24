@@ -16,10 +16,23 @@ cargo run --release
 | Gap between modules | Drag to resize, double-click to reset to 50/50 |
 | Placing a new module | Click to drop, **Esc** or right-click to cancel |
 | Any settings slider | Scroll to adjust (Shift: finer steps) |
-| Over a waveform | Scroll to change its gain (Shift: 0.1 dB steps) |
+| Over a waveform, oscilloscope or vectorscope | Scroll to change its gain (Shift: 0.1 dB steps) |
+| Peak meter | Click to reset the clip lights |
+| Loudness | Click to reset the integrated measurement (also resets itself in the silence between songs) |
 | Keys **1–9** | Switch to preset 1–9 (alphabetical order, numbers shown in the preset menu) |
 
 Closing a popped-out window docks the module back into the main window.
+
+## Views
+
+Waveform · Spectrum (line / fill / octave bars, optional note colors) · Spectrogram ·
+Oscilloscope (bass-locked trigger) · Vectorscope + correlation · Peak meter (digital / PPM) ·
+VU meter (analog needles) · Loudness (EBU R128: momentary, short-term, integrated, LRA, true peak).
+
+Every view's settings include **Glow** (strength comes from the theme) and **Trails** (phosphor
+persistence; the theme's `trail_scale` multiplies it).
+
+Default presets: **1 Main** (waveform + meter), **2 Minimal**, **3 Studio** (all analysis views).
 
 ## Files (`~/.config/visualizer/`)
 
@@ -34,5 +47,7 @@ Closing a popped-out window docks the module back into the main window.
 - **Keep Spotify's own volume at 100%** and use system volume. The app hears audio after the
   app's volume slider, so turning Spotify down shrinks every reading.
 - Loud modern masters really do peak at 0 dBFS all the time; the meters are telling the truth.
-  The RMS bar (and the loudness meter, coming in Phase 1) shows how loud they actually are. To make the
+  The RMS bar and the Loudness view (LUFS) show how loud they actually are. To make the
   waveform readable, scroll over it to lower the gain or turn on **Auto gain** in its settings.
+- The VU meter's 0 VU reference defaults to −18 dBFS (studio convention). Modern masters will pin
+  it; raise the reference (e.g. −10) in its settings to keep the needles moving.

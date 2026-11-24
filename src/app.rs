@@ -42,16 +42,32 @@ fn default_layout() -> Layout {
 fn default_presets() -> Vec<(&'static str, Preset)> {
     let mut minimal = waveform::Waveform::default();
     minimal.layout = waveform::Layout::Mid;
+    let leaf = |id, view| Box::new(Node::Leaf(Module { id, view }));
+    let split = |axis, frac, a, b| Box::new(Node::Split { axis, frac, a, b });
+    let studio = split(
+        Axis::Row,
+        0.55,
+        split(Axis::Column, 0.5, leaf(1, View::Spectrum(Default::default())), leaf(2, View::Spectrogram(Default::default()))),
+        split(
+            Axis::Row,
+            0.55,
+            split(Axis::Column, 0.5, leaf(3, View::Scope(Default::default())), leaf(4, View::Vectorscope(Default::default()))),
+            split(Axis::Column, 0.4, leaf(5, View::Vu(Default::default())), leaf(6, View::Loudness(Default::default()))),
+        ),
+    );
     vec![
         ("Main", Preset { layout: default_layout(), theme: None }),
         ("Minimal", Preset { layout: Layout::single(View::Waveform(minimal)), theme: None }),
+        ("Studio", Preset { layout: Layout { root: Some(*studio), floating: vec![] }, theme: None }),
     ]
 }
 
 impl VizApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
         let rs = cc.wgpu_render_state.as_ref().ok_or("the wgpu renderer is not available")?;
+        crate::gpu::init(rs);
         waveform::init_gpu(rs);
+        crate::views::spectrogram::init_gpu(rs);
 
         let config = config::load_config();
         let themes = ThemeManager::new(config::themes_dir(), &config.theme);

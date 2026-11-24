@@ -11,23 +11,52 @@ accent     = "#33ff66"
 grid       = "#33ff6614"
 warn       = "#ccff33"
 clip       = "#ff5533"
+left       = "#33ff66cc"
+right      = "#a6ff33cc"
 
 [style]
 corner_radius = 2.0
 
 [waveform]
 gradient    = ["#0f5c22", "#33ff66@0.6", "#d6ffe0"]
-left        = "#33ff66cc"
-right       = "#a6ff33cc"
 rms_color   = "#d6ffe0"
 rms_mix     = 0.5
 center_line = "#33ff6626"
+
+[spectrum]
+gradient   = ["#0f5c22", "#33ff66@0.7", "#d6ffe0"]
+line       = "#8dff9e"
+fill_alpha = 0.35
+peak       = "#33ff6655"
+
+[spectrogram]
+colormap = ["#03080300", "#0b2e14@0.25", "#1f8a3a@0.5", "#33ff66@0.75", "#d6ffe0"]
+
+[scope]
+color = "#33ff66"
+
+[vectorscope]
+color = "#33ff66"
+intensity = 0.45
 
 [meter]
 gradient  = ["#1f8a3a", "#33ff66@0.75", "#ccff33@0.9", "#ff5533"]
 track     = "#33ff660d"
 peak_hold = "#d6ffe0"
 
+[vu]
+face   = "#0c1a0c"
+ink    = "#8dff9e"
+red    = "#ff5533"
+needle = "#d6ffe0"
+
+[loudness]
+momentary  = "#33ff66"
+short_term = "#a6ff33"
+integrated = "#d6ffe0"
+target     = "#ccff33"
+
 [fx]
-glow        = 0.8
-persistence = 0.6
+glow        = 1.0
+glow_radius = 8.0
+trail_scale = 2.5

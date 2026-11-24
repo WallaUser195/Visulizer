@@ -228,11 +228,17 @@ pub struct Theme {
     pub inherits: Option<String>,
     pub name: String,
     pub dark: bool,
+    pub notes: [Color; 12],
     pub colors: Colors,
     pub style: StyleTokens,
     pub waveform: WaveformTheme,
+    pub spectrum: SpectrumTheme,
+    pub spectrogram: SpectrogramTheme,
+    pub scope: ScopeTheme,
+    pub vectorscope: VectorscopeTheme,
     pub meter: MeterTheme,
-    pub notes: [Color; 12],
+    pub vu: VuTheme,
+    pub loudness: LoudnessTheme,
     pub fx: Fx,
 }
 
@@ -248,6 +254,9 @@ pub struct Colors {
     pub grid: Color,
     pub warn: Color,
     pub clip: Color,
+    /// Channel colors, used by every view that shows left and right separately.
+    pub left: Color,
+    pub right: Color,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -266,11 +275,44 @@ pub struct StyleTokens {
 #[serde(deny_unknown_fields)]
 pub struct WaveformTheme {
     pub gradient: Gradient,
-    pub left: Color,
-    pub right: Color,
     pub rms_color: Color,
     pub rms_mix: f32,
     pub center_line: Color,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SpectrumTheme {
+    /// Fill, bottom → top.
+    pub gradient: Gradient,
+    pub line: Color,
+    pub line_width: f32,
+    pub fill_alpha: f32,
+    pub peak: Color,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SpectrogramTheme {
+    /// Quiet → loud. Transparent low end lets the module background show through.
+    pub colormap: Gradient,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeTheme {
+    /// Trace color for mono modes (L/R modes use colors.left / colors.right).
+    pub color: Color,
+    pub line_width: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VectorscopeTheme {
+    pub color: Color,
+    pub line_width: f32,
+    /// Brightness of each trace segment; overlapping traces add up.
+    pub intensity: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -284,9 +326,31 @@ pub struct MeterTheme {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct VuTheme {
+    pub face: Color,
+    pub ink: Color,
+    pub red: Color,
+    pub needle: Color,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LoudnessTheme {
+    pub momentary: Color,
+    pub short_term: Color,
+    pub integrated: Color,
+    pub target: Color,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Fx {
+    /// Glow intensity for views with glow enabled (0 = none).
     pub glow: f32,
-    pub persistence: f32,
+    /// Glow blur radius in points.
+    pub glow_radius: f32,
+    /// Multiplies every view's trail (persistence) time. 0 disables trails.
+    pub trail_scale: f32,
 }
 
 impl Theme {

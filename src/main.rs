@@ -2,6 +2,7 @@ mod analysis;
 mod app;
 mod audio;
 mod config;
+mod gpu;
 mod layout;
 mod presets;
 mod theme;

@@ -13,7 +13,7 @@ name = "Midnight"
 dark = true
 
 # One color per pitch class, C through B. Used by the musical views (piano roll, chroma,
-# pitch trace) so a note has the same color everywhere.
+# pitch trace, spectrum "note colors") so a note has the same color everywhere.
 notes = [
   "#f7768e", "#ff9e64", "#e0af68", "#d4c86a", "#9ece6a", "#73daca",
   "#2ac3de", "#7dcfff", "#7aa2f7", "#9d7cd8", "#bb9af7", "#e27bd4",
@@ -32,6 +32,9 @@ accent     = "#7aa2f7"
 grid       = "#ffffff12"
 warn       = "#e0af68"
 clip       = "#f7768e"
+# Channel colors used wherever left and right are shown separately.
+left       = "#7dcfffcc"
+right      = "#bb9af7cc"
 
 [style]
 font_size     = 14.0
@@ -43,13 +46,30 @@ padding       = 4.0
 [waveform]
 # Colors the waveform by loudness (used when a view's color mode is "Level").
 gradient    = ["#2ac3de", "#7aa2f7@0.45", "#bb9af7@0.75", "#f7768e"]
-# Per-channel colors (used when a view's color mode is "Channel").
-left        = "#7dcfffcc"
-right       = "#bb9af7cc"
 # The inner RMS band is mixed toward this color by rms_mix (0 = same as peak, 1 = solid rms_color).
 rms_color   = "#ffffff"
 rms_mix     = 0.35
 center_line = "#ffffff1a"
+
+[spectrum]
+# Fill gradient from the bottom of the view to the top.
+gradient   = ["#2ac3de", "#7aa2f7@0.4", "#bb9af7@0.7", "#f7768e"]
+line       = "#c0caf5"
+line_width = 1.5
+fill_alpha = 0.45
+peak       = "#ffffff4d"
+
+[spectrogram]
+colormap = ["#0b0e1400", "#1a1f4b@0.2", "#3d59a1@0.4", "#7aa2f7@0.58", "#bb9af7@0.74", "#f7768e@0.88", "#ffe2e8"]
+
+[scope]
+color      = "#9ece6a"
+line_width = 1.5
+
+[vectorscope]
+color      = "#73daca"
+line_width = 1.2
+intensity  = 0.35
 
 [meter]
 # Gradient positions are fractions of the meter's range (0 = bottom, 1 = 0 dBFS).
@@ -59,7 +79,22 @@ peak_hold = "#ffffffcc"
 # Opacity of the fast peak bar when the RMS bar is drawn on top of it.
 peak_alpha = 0.45
 
+[vu]
+# Analog VU meter dial.
+face   = "#1c2433"
+ink    = "#c8d3e0"
+red    = "#f7768e"
+needle = "#e0af68"
+
+[loudness]
+momentary  = "#7dcfff"
+short_term = "#bb9af7"
+integrated = "#9ece6a"
+target     = "#e0af68"
+
 [fx]
-# Reserved for the shader post-effects (glow, phosphor persistence) coming in Phase 1.
-glow        = 0.0
-persistence = 0.0
+# Glow: a soft bloom around bright drawing (views can switch it off individually).
+glow        = 0.35
+glow_radius = 8.0
+# Multiplies each view's trail time (phosphor persistence). 0 = no trails anywhere.
+trail_scale = 1.0

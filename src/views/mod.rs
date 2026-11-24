@@ -5,7 +5,14 @@
 //! - Colors and visual styling come from the theme, never literals.
 //! - Every behavioral number is a setting, shown in the view's settings menu.
 
+pub mod fft;
+pub mod loudness;
 pub mod meter;
+pub mod scope;
+pub mod spectrogram;
+pub mod spectrum;
+pub mod vectorscope;
+pub mod vu;
 pub mod waveform;
 
 use egui::{Event, MouseWheelUnit, Response, Ui};
@@ -13,12 +20,19 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::AnalysisShared;
+use crate::gpu::FxParams;
 use crate::theme::Theme;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum View {
     Waveform(waveform::Waveform),
     Meter(meter::Meter),
+    Spectrum(spectrum::Spectrum),
+    Spectrogram(spectrogram::Spectrogram),
+    Scope(scope::Scope),
+    Vectorscope(vectorscope::Vectorscope),
+    Vu(vu::Vu),
+    Loudness(loudness::LoudnessView),
 }
 
 /// Space at the top of a module kept clear of important content, so the module's grip
@@ -33,7 +47,13 @@ pub struct ViewCtx<'a> {
 
 pub const KINDS: &[(&str, fn() -> View)] = &[
     ("Waveform", || View::Waveform(Default::default())),
+    ("Spectrum", || View::Spectrum(Default::default())),
+    ("Spectrogram", || View::Spectrogram(Default::default())),
+    ("Oscilloscope", || View::Scope(Default::default())),
+    ("Vectorscope", || View::Vectorscope(Default::default())),
     ("Peak meter", || View::Meter(Default::default())),
+    ("VU meter", || View::Vu(Default::default())),
+    ("Loudness", || View::Loudness(Default::default())),
 ];
 
 impl View {
@@ -41,6 +61,12 @@ impl View {
         match self {
             View::Waveform(_) => "Waveform",
             View::Meter(_) => "Peak meter",
+            View::Spectrum(_) => "Spectrum",
+            View::Spectrogram(_) => "Spectrogram",
+            View::Scope(_) => "Oscilloscope",
+            View::Vectorscope(_) => "Vectorscope",
+            View::Vu(_) => "VU meter",
+            View::Loudness(_) => "Loudness",
         }
     }
 
@@ -49,6 +75,12 @@ impl View {
         let resp = match self {
             View::Waveform(v) => v.ui(ui, cx, id),
             View::Meter(v) => v.ui(ui, cx),
+            View::Spectrum(v) => v.ui(ui, cx, id),
+            View::Spectrogram(v) => v.ui(ui, cx, id),
+            View::Scope(v) => v.ui(ui, cx, id),
+            View::Vectorscope(v) => v.ui(ui, cx, id),
+            View::Vu(v) => v.ui(ui, cx),
+            View::Loudness(v) => v.ui(ui, cx),
         };
         resp.context_menu(|ui| self.settings_ui(ui));
     }
@@ -58,6 +90,12 @@ impl View {
         match self {
             View::Waveform(v) => v.settings_ui(ui),
             View::Meter(v) => v.settings_ui(ui),
+            View::Spectrum(v) => v.settings_ui(ui),
+            View::Spectrogram(v) => v.settings_ui(ui),
+            View::Scope(v) => v.settings_ui(ui),
+            View::Vectorscope(v) => v.settings_ui(ui),
+            View::Vu(v) => v.settings_ui(ui),
+            View::Loudness(v) => v.settings_ui(ui),
         }
     }
 }
@@ -124,4 +162,176 @@ pub fn slider(
         .inner
     })
     .inner
+}
+
+/// Per-view effect settings. The look (glow strength, radius) comes from the theme; the view
+/// decides whether to use glow and how long its trails last.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FxSettings {
+    pub glow: bool,
+    /// Phosphor persistence in seconds (scaled by the theme's trail_scale). 0 = no trails.
+    pub trails_secs: f32,
+}
+
+impl Default for FxSettings {
+    fn default() -> Self {
+        FxSettings { glow: true, trails_secs: 0.0 }
+    }
+}
+
+impl FxSettings {
+    pub fn with_trails(trails_secs: f32) -> Self {
+        FxSettings { glow: true, trails_secs }
+    }
+
+    pub fn params(&self, ui: &Ui, theme: &Theme) -> FxParams {
+        FxParams {
+            trails_secs: self.trails_secs * theme.fx.trail_scale,
+            dt: ui.input(|i| i.stable_dt).clamp(0.0, 0.1),
+            glow: if self.glow { theme.fx.glow } else { 0.0 },
+            glow_radius_px: theme.fx.glow_radius * ui.ctx().pixels_per_point(),
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui) {
+        ui.checkbox(&mut self.glow, "Glow (strength set by theme)");
+        slider(ui, "Trails", &mut self.trails_secs, 0.0..=2.0, " s", 0.05);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FreqAxis {
+    Log,
+    Linear,
+}
+
+impl FreqAxis {
+    /// Position (0..1) of frequency `f` on an axis spanning `lo..hi`.
+    pub fn to_t(self, f: f32, lo: f32, hi: f32) -> f32 {
+        match self {
+            FreqAxis::Log => (f.max(1.0) / lo).ln() / (hi / lo).ln(),
+            FreqAxis::Linear => (f - lo) / (hi - lo),
+        }
+    }
+
+    pub fn to_freq(self, t: f32, lo: f32, hi: f32) -> f32 {
+        match self {
+            FreqAxis::Log => lo * (hi / lo).powf(t),
+            FreqAxis::Linear => lo + (hi - lo) * t,
+        }
+    }
+
+    pub fn combo(&mut self, ui: &mut Ui) {
+        egui::ComboBox::from_id_salt("freq_axis").selected_text(format!("Axis: {self:?}")).show_ui(ui, |ui| {
+            ui.selectable_value(self, FreqAxis::Log, "Log");
+            ui.selectable_value(self, FreqAxis::Linear, "Linear");
+        });
+    }
+}
+
+/// Grid frequencies with labels.
+pub const FREQ_GRID: &[(f32, &str)] = &[
+    (20.0, "20"),
+    (50.0, "50"),
+    (100.0, "100"),
+    (200.0, "200"),
+    (500.0, "500"),
+    (1000.0, "1k"),
+    (2000.0, "2k"),
+    (5000.0, "5k"),
+    (10000.0, "10k"),
+    (20000.0, "20k"),
+];
+
+/// Pitch class (0 = C) of a frequency, A4 = 440 Hz.
+pub fn pitch_class(f: f32) -> usize {
+    let midi = 69.0 + 12.0 * (f.max(1.0) / 440.0).log2();
+    (midi.round() as i64).rem_euclid(12) as usize
+}
+
+/// Which channel(s) a view analyzes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Channel {
+    Mid,
+    Side,
+    Left,
+    Right,
+    /// Left and right drawn separately.
+    Stereo,
+}
+
+impl Channel {
+    pub fn sample(self, f: [f32; 2], which: usize) -> f32 {
+        match self {
+            Channel::Mid => 0.5 * (f[0] + f[1]),
+            Channel::Side => 0.5 * (f[0] - f[1]),
+            Channel::Left => f[0],
+            Channel::Right => f[1],
+            Channel::Stereo => f[which.min(1)],
+        }
+    }
+
+    /// Number of separate signals this produces.
+    pub fn count(self) -> usize {
+        if self == Channel::Stereo { 2 } else { 1 }
+    }
+
+    pub fn combo(&mut self, ui: &mut Ui, allow_stereo: bool) {
+        egui::ComboBox::from_id_salt("channel").selected_text(format!("Channel: {self:?}")).show_ui(ui, |ui| {
+            ui.selectable_value(self, Channel::Mid, "Mid (L+R)");
+            ui.selectable_value(self, Channel::Side, "Side (L−R)");
+            ui.selectable_value(self, Channel::Left, "Left");
+            ui.selectable_value(self, Channel::Right, "Right");
+            if allow_stereo {
+                ui.selectable_value(self, Channel::Stereo, "Left + Right");
+            }
+        });
+    }
+}
+
+/// Draw frequency grid lines and labels. `along_x`: frequency runs horizontally.
+pub fn freq_grid(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    axis: FreqAxis,
+    lo: f32,
+    hi: f32,
+    along_x: bool,
+    theme: &Theme,
+    labels: bool,
+) {
+    let stroke = egui::Stroke::new(theme.style.line_width, theme.colors.grid.c32());
+    let font = egui::FontId::proportional(theme.style.font_size * 0.7);
+    for &(f, label) in FREQ_GRID {
+        if f < lo || f > hi {
+            continue;
+        }
+        let t = axis.to_t(f, lo, hi);
+        if along_x {
+            let x = rect.left() + t * rect.width();
+            painter.vline(x, rect.y_range(), stroke);
+            if labels {
+                painter.text(
+                    egui::pos2(x + 3.0, rect.bottom() - 2.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    label,
+                    font.clone(),
+                    theme.colors.text_dim.c32(),
+                );
+            }
+        } else {
+            let y = rect.bottom() - t * rect.height();
+            painter.hline(rect.x_range(), y, stroke);
+            if labels {
+                painter.text(
+                    egui::pos2(rect.left() + 3.0, y - 1.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    label,
+                    font.clone(),
+                    theme.colors.text_dim.c32(),
+                );
+            }
+        }
+    }
 }

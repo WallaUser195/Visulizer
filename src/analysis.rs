@@ -1,25 +1,39 @@
 //! Analysis thread: drains the capture ring buffer and maintains shared history that views read.
 //!
-//! Phase 0 keeps a history of per-block summaries (min/max/sum of squares for L, R, and mid).
-//! Waveforms and meters are built from these, and each view applies its own time window and
-//! ballistics. Later phases add FFT frames, pitch, onsets, etc. alongside.
+//! - Block summaries (min/max/sum of squares for L, R, mid per 32 samples): waveform, meters.
+//! - Raw stereo sample history (a few seconds): spectrum, spectrogram, scope, vectorscope.
+//! - EBU R128 loudness (momentary/short-term/integrated/LRA/true peak) with a history: loudness view.
+//!
+//! Views do their own per-view processing (FFT sizes, ballistics, …) on top of this. Work that
+//! must see every sample (loudness integration) or is heavy (later: pitch, beats, ML) lives here.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use ebur128::{EbuR128, Mode};
 use parking_lot::Mutex;
 
 /// Samples per summary block. 32 samples is about 0.67 ms at 48 kHz.
 pub const BLOCK: usize = 32;
-/// How much history to keep.
+/// How much block history to keep.
 pub const HISTORY_SECS: f64 = 65.0;
+/// Raw sample history length in frames (power of two). About 5.5 s at 48 kHz.
+pub const RAW_FRAMES: usize = 1 << 18;
+/// Loudness values are published at this rate (Hz), and the history is kept at this resolution.
+pub const LOUDNESS_RATE: f64 = 10.0;
+/// One hour of loudness history.
+const LOUDNESS_HISTORY: usize = 36_000;
 
 pub const CH_L: usize = 0;
 pub const CH_R: usize = 1;
 pub const CH_MID: usize = 2;
+
+/// LUFS value used for "no signal" (EBU R128 gates everything below -70 LUFS).
+pub const LUFS_FLOOR: f32 = -70.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Block {
@@ -37,18 +51,93 @@ impl Block {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Loudness {
+    /// LUFS (EBU R128), clamped to `LUFS_FLOOR`.
+    pub momentary: f32,
+    pub short_term: f32,
+    pub integrated: f32,
+    /// Loudness range, LU.
+    pub range: f32,
+    /// True peak over the last publish interval, dBTP, per channel.
+    pub true_peak_now: [f32; 2],
+    /// Highest true peak since the last reset, dBTP.
+    pub true_peak_max: [f32; 2],
+    /// (momentary, short-term) at `LOUDNESS_RATE` Hz, newest last.
+    pub history: VecDeque<(f32, f32)>,
+    /// Increments on every reset (manual or automatic).
+    pub resets: u64,
+    /// Seconds since the last reset.
+    pub since_reset: f64,
+}
+
+impl Default for Loudness {
+    fn default() -> Self {
+        Loudness {
+            momentary: LUFS_FLOOR,
+            short_term: LUFS_FLOOR,
+            integrated: LUFS_FLOOR,
+            range: 0.0,
+            true_peak_now: [-120.0; 2],
+            true_peak_max: [-120.0; 2],
+            history: VecDeque::new(),
+            resets: 0,
+            since_reset: 0.0,
+        }
+    }
+}
+
+impl Loudness {
+    /// Copy of the current values without the (large) history.
+    pub fn clone_summary(&self) -> Loudness {
+        Loudness {
+            momentary: self.momentary,
+            short_term: self.short_term,
+            integrated: self.integrated,
+            range: self.range,
+            true_peak_now: self.true_peak_now,
+            true_peak_max: self.true_peak_max,
+            history: VecDeque::new(),
+            resets: self.resets,
+            since_reset: self.since_reset,
+        }
+    }
+}
+
+/// Requests from views to the analysis thread.
+#[derive(Clone, Debug, Default)]
+pub struct LoudnessControl {
+    pub reset_requested: bool,
+    /// Reset integrated loudness after this much silence (seconds), e.g. between songs. 0 = never.
+    pub auto_reset_silence_secs: f32,
+}
+
 pub struct AnalysisShared {
     pub rate: u32,
     /// Total number of blocks ever pushed (absolute index of the next block).
     pub total: u64,
+    /// Total number of raw frames ever pushed.
+    pub frames: u64,
     /// Bumped when history is reset (e.g. sample-rate change), so views can drop cached state.
     pub generation: u64,
+    pub loudness: Loudness,
+    pub loudness_ctl: LoudnessControl,
     ring: Vec<Block>,
+    raw: Vec<[f32; 2]>,
 }
 
 impl AnalysisShared {
     pub fn new() -> Self {
-        AnalysisShared { rate: 0, total: 0, generation: 0, ring: Vec::new() }
+        AnalysisShared {
+            rate: 0,
+            total: 0,
+            frames: 0,
+            generation: 0,
+            loudness: Loudness::default(),
+            loudness_ctl: LoudnessControl::default(),
+            ring: Vec::new(),
+            raw: vec![[0.0; 2]; RAW_FRAMES],
+        }
     }
 
     pub fn blocks_per_sec(&self) -> f64 {
@@ -68,18 +157,58 @@ impl AnalysisShared {
         (from..to.max(from)).map(move |i| &self.ring[(i % len) as usize])
     }
 
+    /// Oldest raw frame index still in history.
+    pub fn oldest_frame(&self) -> u64 {
+        self.frames.saturating_sub(RAW_FRAMES as u64)
+    }
+
+    /// Append raw frames `[from, to)` (clamped to what's available) to `out`.
+    /// Returns the index of the first frame actually copied.
+    pub fn copy_frames(&self, from: u64, to: u64, out: &mut Vec<[f32; 2]>) -> u64 {
+        let from = from.max(self.oldest_frame());
+        let to = to.min(self.frames).max(from);
+        let mask = RAW_FRAMES as u64 - 1;
+        let (a, b) = ((from & mask) as usize, (to & mask) as usize);
+        if to - from == 0 {
+            return from;
+        }
+        if a < b {
+            out.extend_from_slice(&self.raw[a..b]);
+        } else {
+            out.extend_from_slice(&self.raw[a..]);
+            out.extend_from_slice(&self.raw[..b]);
+        }
+        from
+    }
+
+    /// Append the newest `n` frames to `out`. Returns the index of the first frame copied.
+    pub fn copy_latest(&self, n: usize, out: &mut Vec<[f32; 2]>) -> u64 {
+        self.copy_frames(self.frames.saturating_sub(n as u64), self.frames, out)
+    }
+
     fn reset(&mut self, rate: u32) {
         let cap = ((rate as f64 / BLOCK as f64) * HISTORY_SECS).ceil() as usize;
         self.rate = rate;
         self.total = 0;
+        self.frames = 0;
         self.generation += 1;
         self.ring = vec![Block::EMPTY; cap.max(1)];
+        self.raw.iter_mut().for_each(|f| *f = [0.0; 2]);
+        self.loudness = Loudness::default();
     }
 
-    fn push(&mut self, b: Block) {
+    fn push_block(&mut self, b: Block) {
         let len = self.ring.len() as u64;
         self.ring[(self.total % len) as usize] = b;
         self.total += 1;
+    }
+
+    fn push_frames(&mut self, frames: &[[f32; 2]]) {
+        let mask = RAW_FRAMES as u64 - 1;
+        for f in frames {
+            self.raw[(self.frames & mask) as usize] = *f;
+            self.frames += 1;
+        }
     }
 }
 
@@ -144,11 +273,101 @@ impl Accum {
     }
 }
 
+fn db(x: f64) -> f32 {
+    (20.0 * x.max(1e-6).log10()) as f32
+}
+
+fn lufs(v: Result<f64, ebur128::Error>) -> f32 {
+    v.ok().filter(|x| x.is_finite()).map_or(LUFS_FLOOR, |x| (x as f32).max(LUFS_FLOOR))
+}
+
+/// Loudness measurement state, owned by the analysis thread.
+struct LoudnessMeter {
+    ebu: EbuR128,
+    rate: u32,
+    frames_since_publish: usize,
+    tp_window: [f64; 2],
+    silent_secs: f64,
+}
+
+impl LoudnessMeter {
+    fn new(rate: u32) -> Option<Self> {
+        let mode = Mode::I | Mode::LRA | Mode::TRUE_PEAK | Mode::HISTOGRAM;
+        EbuR128::new(2, rate, mode)
+            .map_err(|e| log::warn!("loudness meter unavailable: {e:?}"))
+            .ok()
+            .map(|ebu| LoudnessMeter { ebu, rate, frames_since_publish: 0, tp_window: [0.0; 2], silent_secs: 0.0 })
+    }
+
+    fn feed(&mut self, interleaved: &[f32], shared: &Mutex<AnalysisShared>) {
+        if interleaved.is_empty() || self.ebu.add_frames_f32(interleaved).is_err() {
+            return;
+        }
+        for (c, tp) in self.tp_window.iter_mut().enumerate() {
+            *tp = tp.max(self.ebu.prev_true_peak(c as u32).unwrap_or(0.0));
+        }
+        self.frames_since_publish += interleaved.len() / 2;
+        let interval = (self.rate as f64 / LOUDNESS_RATE) as usize;
+        if self.frames_since_publish < interval {
+            return;
+        }
+        let dt = self.frames_since_publish as f64 / self.rate as f64;
+        self.frames_since_publish = 0;
+
+        let momentary = lufs(self.ebu.loudness_momentary());
+        let short_term = lufs(self.ebu.loudness_shortterm());
+        let mut s = shared.lock();
+
+        // Silence between tracks → start a fresh integrated measurement when audio resumes.
+        let ctl = std::mem::take(&mut s.loudness_ctl.reset_requested);
+        let auto = s.loudness_ctl.auto_reset_silence_secs as f64;
+        if momentary <= LUFS_FLOOR + 0.5 {
+            self.silent_secs += dt;
+        } else {
+            let was_silent_long = auto > 0.0 && self.silent_secs >= auto;
+            self.silent_secs = 0.0;
+            if was_silent_long {
+                self.reset(&mut s.loudness);
+            }
+        }
+        if ctl {
+            self.reset(&mut s.loudness);
+        }
+
+        let l = &mut s.loudness;
+        l.momentary = momentary;
+        l.short_term = short_term;
+        l.integrated = lufs(self.ebu.loudness_global());
+        l.range = self.ebu.loudness_range().unwrap_or(0.0) as f32;
+        l.since_reset += dt;
+        for c in 0..2 {
+            l.true_peak_now[c] = db(self.tp_window[c]);
+            l.true_peak_max[c] = l.true_peak_max[c].max(l.true_peak_now[c]);
+        }
+        self.tp_window = [0.0; 2];
+        if l.history.len() >= LOUDNESS_HISTORY {
+            l.history.pop_front();
+        }
+        l.history.push_back((momentary, short_term));
+    }
+
+    fn reset(&mut self, l: &mut Loudness) {
+        self.ebu.reset();
+        l.integrated = LUFS_FLOOR;
+        l.range = 0.0;
+        l.true_peak_max = [-120.0; 2];
+        l.resets += 1;
+        l.since_reset = 0.0;
+    }
+}
+
 fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
     let mut input: Option<(rtrb::Consumer<f32>, Arc<AtomicU32>)> = None;
     let mut acc = Accum::new();
-    let mut pending: Vec<Block> = Vec::with_capacity(8192);
+    let mut blocks: Vec<Block> = Vec::with_capacity(8192);
+    let mut frames: Vec<[f32; 2]> = Vec::with_capacity(1 << 16);
     let mut carry: Option<f32> = None;
+    let mut loud: Option<LoudnessMeter> = None;
 
     loop {
         while let Ok(msg) = rx.try_recv() {
@@ -174,28 +393,60 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
                     if shared.lock().rate != rate {
                         shared.lock().reset(rate);
                         acc = Accum::new();
+                        loud = LoudnessMeter::new(rate);
                     }
                     let (a, b) = chunk.as_slices();
                     for &v in a.iter().chain(b.iter()) {
                         match carry.take() {
                             None => carry = Some(v),
                             Some(l) => {
+                                frames.push([l, v]);
                                 if let Some(block) = acc.add(l, v) {
-                                    pending.push(block);
+                                    blocks.push(block);
                                 }
                             }
                         }
                     }
                     chunk.commit_all();
-                    if !pending.is_empty() {
-                        let mut s = shared.lock();
-                        for b in pending.drain(..) {
-                            s.push(b);
+                    if !frames.is_empty() {
+                        {
+                            let mut s = shared.lock();
+                            for b in blocks.drain(..) {
+                                s.push_block(b);
+                            }
+                            s.push_frames(&frames);
                         }
+                        if let Some(l) = &mut loud {
+                            l.feed(frames.as_flattened(), &shared);
+                        }
+                        frames.clear();
                     }
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_ring_wraps() {
+        let mut s = AnalysisShared::new();
+        s.reset(48_000);
+        let n = RAW_FRAMES + 100;
+        let frames: Vec<[f32; 2]> = (0..n).map(|i| [i as f32, 0.0]).collect();
+        s.push_frames(&frames);
+        let mut out = Vec::new();
+        let first = s.copy_latest(10, &mut out);
+        assert_eq!(first, n as u64 - 10);
+        assert_eq!(out.iter().map(|f| f[0] as usize).collect::<Vec<_>>(), (n - 10..n).collect::<Vec<_>>());
+        out.clear();
+        // Asking for more than is kept clamps to the oldest available frame.
+        let first = s.copy_frames(0, 5, &mut out);
+        assert_eq!(first, s.oldest_frame());
+        assert!(out.is_empty());
     }
 }

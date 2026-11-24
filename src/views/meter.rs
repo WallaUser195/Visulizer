@@ -7,9 +7,20 @@ use super::{GRIP_CLEARANCE, ViewCtx, slider};
 use crate::analysis::{BLOCK, CH_L, CH_R};
 use crate::theme::Gradient;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ballistics {
+    /// Instant attack: shows every sample peak.
+    Digital,
+    /// Peak programme meter: short integration, so single-sample spikes read lower.
+    Ppm,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Meter {
+    pub ballistics: Ballistics,
+    /// PPM integration time.
+    pub ppm_attack_ms: f32,
     /// Bottom of the scale.
     pub range_db: f32,
     /// How fast the bar falls.
@@ -30,6 +41,8 @@ pub struct Meter {
 impl Default for Meter {
     fn default() -> Self {
         Meter {
+            ballistics: Ballistics::Digital,
+            ppm_attack_ms: 5.0,
             range_db: -60.0,
             release_db_per_s: 24.0,
             hold_secs: 1.5,
@@ -55,6 +68,7 @@ struct Runtime {
     hold_db: [f32; 2],
     hold_time: [f64; 2],
     clip: [bool; 2],
+    ppm: [f32; 2],
 }
 
 fn db(x: f32) -> f32 {
@@ -81,9 +95,23 @@ impl Meter {
                 rt.last_block = a.total;
             }
             if a.total > rt.last_block {
+                let block_dt = BLOCK as f32 / a.rate.max(1) as f32;
+                let k = 1.0 - (-block_dt * 1000.0 / self.ppm_attack_ms.max(0.1)).exp();
                 for b in a.range(rt.last_block, a.total) {
                     for (i, ch) in [CH_L, CH_R].into_iter().enumerate() {
-                        new_peak[i] = new_peak[i].max(b.peak(ch));
+                        let p = b.peak(ch);
+                        if self.ballistics == Ballistics::Ppm {
+                            // Integrate toward the peak instead of jumping to it.
+                            if p > rt.ppm[i] {
+                                rt.ppm[i] += (p - rt.ppm[i]) * k;
+                            }
+                            new_peak[i] = new_peak[i].max(rt.ppm[i]);
+                        } else {
+                            new_peak[i] = new_peak[i].max(p);
+                        }
+                        if p >= 1.0 {
+                            rt.clip[i] = true;
+                        }
                     }
                 }
                 let n = ((self.rms_window_ms / 1000.0) as f64 * a.blocks_per_sec()).max(1.0) as u64;
@@ -113,9 +141,8 @@ impl Meter {
             } else if now - rt.hold_time[i] > self.hold_secs as f64 {
                 rt.hold_db[i] = (rt.hold_db[i] - fall).max(rt.peak_db[i]);
             }
-            if new_peak[i] >= 1.0 {
-                rt.clip[i] = true;
-            }
+            // The PPM integrator releases along with the displayed level.
+            rt.ppm[i] = rt.ppm[i].min(10f32.powf(rt.peak_db[i] / 20.0));
         }
     }
 
@@ -238,6 +265,18 @@ impl Meter {
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("Peak meter");
+        egui::ComboBox::from_id_salt("ballistics")
+            .selected_text(match self.ballistics {
+                Ballistics::Digital => "Ballistics: digital peak",
+                Ballistics::Ppm => "Ballistics: PPM",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.ballistics, Ballistics::Digital, "Digital peak (instant)");
+                ui.selectable_value(&mut self.ballistics, Ballistics::Ppm, "PPM (integrating)");
+            });
+        ui.add_enabled_ui(self.ballistics == Ballistics::Ppm, |ui| {
+            slider(ui, "  Integration", &mut self.ppm_attack_ms, 0.5..=50.0, " ms", 0.5);
+        });
         slider(ui, "Range", &mut self.range_db, -96.0..=-12.0, " dB", 6.0);
         slider(ui, "Release", &mut self.release_db_per_s, 2.0..=120.0, " dB/s", 2.0);
         slider(ui, "Peak hold", &mut self.hold_secs, 0.0..=10.0, " s", 0.5);

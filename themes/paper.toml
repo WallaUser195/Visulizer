@@ -17,14 +17,30 @@ accent     = "#c0392b"
 grid       = "#0000001a"
 warn       = "#b7791f"
 clip       = "#c0392b"
+left       = "#2b2a28cc"
+right      = "#c0392bcc"
 
 [waveform]
 gradient    = ["#2b2a28", "#4a4640@0.6", "#c0392b"]
-left        = "#2b2a28cc"
-right       = "#c0392bcc"
 rms_color   = "#f4f1ea"
 rms_mix     = 0.3
 center_line = "#0000001f"
+
+[spectrum]
+gradient   = ["#4a4640", "#2b2a28@0.6", "#c0392b"]
+line       = "#2b2a28"
+fill_alpha = 0.2
+peak       = "#c0392b66"
+
+[spectrogram]
+colormap = ["#f4f1ea00", "#d8cfbd@0.25", "#857f72@0.5", "#2b2a28@0.75", "#c0392b"]
+
+[scope]
+color = "#2b2a28"
+
+[vectorscope]
+color = "#2b2a28"
+intensity = 0.25
 
 [meter]
 gradient  = ["#4a6b3a", "#4a6b3a@0.7", "#b7791f@0.88", "#c0392b"]
@@ -32,3 +48,17 @@ track     = "#0000000d"
 peak_hold = "#2b2a28"
 peak_alpha = 0.35
 
+[vu]
+face   = "#efe3c2"
+ink    = "#2b2a28"
+red    = "#c0392b"
+needle = "#2b2a28"
+
+[loudness]
+momentary  = "#857f72"
+short_term = "#2b2a28"
+integrated = "#c0392b"
+target     = "#b7791f"
+
+[fx]
+glow = 0.0

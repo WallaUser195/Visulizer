@@ -7,7 +7,8 @@ use egui::{Response, Sense, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt as _;
 
-use super::{ViewCtx, slider, wheel_steps};
+use super::{FxSettings, ViewCtx, slider, wheel_steps};
+use crate::gpu::{self, FxParams, SCENE_FORMAT, size_px};
 use crate::analysis::{BLOCK, CH_L, CH_MID, CH_R};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +47,7 @@ pub struct Waveform {
     pub bar_px: f32,
     pub gap_px: f32,
     pub show_center: bool,
+    pub fx: FxSettings,
     #[serde(skip)]
     rt: Runtime,
 }
@@ -71,6 +73,7 @@ impl Default for Waveform {
             bar_px: 1.0,
             gap_px: 0.0,
             show_center: true,
+            fx: FxSettings::default(),
             rt: Runtime::default(),
         }
     }
@@ -201,16 +204,18 @@ impl Waveform {
             bar: 2.0 * bar / width_px,
             _pad: [0.0; 2],
             lane: lanes,
-            series_color: [t.left.f32(), t.right.f32()],
+            series_color: [theme.colors.left.f32(), theme.colors.right.f32()],
             rms_color: t.rms_color.f32(),
             grad_colors,
             grad_pos,
             grad_count: [grad_count, 0, 0, 0],
         };
         let instances = data.len() as u32;
+        let size = size_px(rect, ppp);
+        let fx = self.fx.params(ui, theme);
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
-            WaveCallback { id, uniforms, data, instances },
+            WaveCallback { id, size, fx, uniforms, data, instances },
         ));
 
         // Gain readout: shown briefly after scrolling, and always while hovering.
@@ -268,6 +273,8 @@ impl Waveform {
         ui.checkbox(&mut self.show_center, "Center line");
         slider(ui, "Bar width", &mut self.bar_px, 1.0..=16.0, " px", 1.0);
         slider(ui, "Bar gap", &mut self.gap_px, 0.0..=16.0, " px", 1.0);
+        ui.separator();
+        self.fx.ui(ui);
         if ui.button("Reset to defaults").clicked() {
             *self = Waveform::default();
         }
@@ -361,7 +368,7 @@ pub fn init_gpu(rs: &egui_wgpu::RenderState) {
             module: &shader,
             entry_point: Some("fs"),
             targets: &[Some(wgpu::ColorTargetState {
-                format: rs.target_format,
+                format: SCENE_FORMAT,
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -378,6 +385,8 @@ pub fn init_gpu(rs: &egui_wgpu::RenderState) {
 
 struct WaveCallback {
     id: u64,
+    size: [u32; 2],
+    fx: FxParams,
     uniforms: Uniforms,
     data: Vec<[f32; 4]>,
     instances: u32,
@@ -389,10 +398,11 @@ impl egui_wgpu::CallbackTrait for WaveCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         _screen: &egui_wgpu::ScreenDescriptor,
-        _encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let Some(gpu) = resources.get_mut::<WaveformGpu>() else { return vec![] };
+        let gpu: &mut WaveformGpu = gpu;
         let needed = (self.data.len().max(1) * 16) as u64;
         let recreate = gpu.views.get(&self.id).is_none_or(|v| v.storage.size() < needed);
         if recreate {
@@ -423,6 +433,15 @@ impl egui_wgpu::CallbackTrait for WaveCallback {
         if !self.data.is_empty() {
             queue.write_buffer(&v.storage, 0, bytemuck::cast_slice(&self.data));
         }
+        let (pipeline, bg) = (gpu.pipeline.clone(), v.bind_group.clone());
+        let instances = self.instances;
+        gpu::with_fx(resources, |fx, _| {
+            fx.render(device, queue, encoder, self.id, self.size, self.fx, |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..12, 0..instances);
+            });
+        });
         vec![]
     }
 
@@ -432,11 +451,8 @@ impl egui_wgpu::CallbackTrait for WaveCallback {
         pass: &mut wgpu::RenderPass<'static>,
         resources: &egui_wgpu::CallbackResources,
     ) {
-        let Some(gpu) = resources.get::<WaveformGpu>() else { return };
-        let Some(v) = gpu.views.get(&self.id) else { return };
-        pass.set_pipeline(&gpu.pipeline);
-        pass.set_bind_group(0, &v.bind_group, &[]);
-        pass.draw(0..12, 0..self.instances);
+        if let Some(fx) = resources.get::<gpu::Fx>() {
+            fx.composite(pass, self.id);
+        }
     }
 }
-

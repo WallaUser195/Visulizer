@@ -81,13 +81,23 @@ Notes from Phase 0:
 - [x] Pixel-exact waveform bars (bar width / gap in px; old "bar gap" made bars vanish)
 - [x] Distinct top bar in dark themes; "Edit themes…" moved into the theme menu
 
-### Phase 1 — Classic views
-- [ ] Spectrum: log/musical axis, multi-resolution, smoothing, peak hold (2→3)
-- [ ] Spectrogram: scrolling GPU texture, colormaps (2–3)
-- [ ] Oscilloscope with trigger (2)
-- [ ] Vectorscope/goniometer + correlation meter, phosphor shader (1–2)
-- [ ] VU / PPM / true-peak meters (1–2)
-- [ ] Loudness: EBU R128 momentary, short-term, integrated, loudness range (2)
+### Phase 1 — Classic views ✅
+- [x] GPU effects pipeline: per-view offscreen float scene, trails (phosphor persistence), glow
+- [x] Spectrum: log/linear axis, slope, attack/release, peak hold, line/fill/octave bars, note colors
+- [x] Spectrogram: GPU ring texture, theme colormap, horizontal or waterfall
+- [x] Oscilloscope with low-passed rising-edge trigger
+- [x] Vectorscope/goniometer + correlation meter, additive phosphor drawing
+- [x] Peak meter: digital or PPM ballistics; analog VU meter view (mass-spring needles)
+- [x] Loudness: EBU R128 momentary, short-term, integrated, loudness range, true peak; history graph;
+      auto reset on silence between songs
+
+Notes from Phase 1:
+- Analysis thread keeps ~5.5 s of raw stereo frames (`copy_latest` / `copy_frames`) next to
+  the block summaries; views do their own FFTs (cheap at these sizes) so each can have its own settings.
+- Loudness uses the `ebur128` crate in histogram mode (constant memory) inside the analysis thread.
+- Not done: multi-resolution spectrum (one FFT size per view for now).
+- Idea for later: Spotify's MPRIS (D-Bus) gives track changes and titles. Use it to reset loudness
+  per song, show the song title, or switch presets per track.
 
 ### Phase 2 — Musical DSP
 - [ ] Constant-Q spectrum with piano keyboard overlay (2–3)
