@@ -21,6 +21,8 @@ pub struct Config {
     pub auto_gain: crate::analysis::AutoGainConfig,
     /// Deep mode: how far the audio is delayed so the models can look ahead (seconds).
     pub deep_delay_secs: f32,
+    /// Preset to switch to when Deep mode turns on ("" = keep the current layout).
+    pub deep_preset: String,
 }
 
 impl Default for Config {
@@ -31,6 +33,7 @@ impl Default for Config {
             preset: None,
             auto_gain: Default::default(),
             deep_delay_secs: 6.0,
+            deep_preset: "Deep".into(),
         }
     }
 }

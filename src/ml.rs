@@ -34,6 +34,8 @@ pub struct DeepNote {
     pub start: u64,
     pub end: u64,
     pub amp: f32,
+    /// Which stem the note was found in (STEM_BASS, STEM_OTHER or STEM_VOCALS).
+    pub stem: usize,
 }
 
 /// Results from the worker, by absolute frame.
@@ -64,6 +66,18 @@ impl DeepShared {
         self.running && f >= self.stems_from && f < self.stems_end
     }
 
+
+    /// Append one stem's audio for frames `[from, to)` to `out` as stereo (zeros where missing).
+    pub fn copy_stem(&self, stem: usize, from: u64, to: u64, out: &mut Vec<[f32; 2]>) {
+        out.extend((from..to).map(|f| {
+            let v = if !self.stems.is_empty() && f >= self.stems_from && f < self.stems_end {
+                self.stems[(f % STEM_RING as u64) as usize][stem]
+            } else {
+                0.0
+            };
+            [v, v]
+        }));
+    }
 
     /// (min, max) of a stem for the block containing frame `block * STEM_BLOCK`.
     pub fn stem_block(&self, stem: usize, block: u64) -> [f32; 2] {
@@ -251,8 +265,9 @@ fn read_results(stdout: impl Read, shared: Arc<Mutex<AnalysisShared>>) {
                 if let Some(list) = msg.get("notes").and_then(|n| n.as_array()) {
                     for n in list {
                         let v: Vec<f64> = n.as_array().map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default();
-                        if v.len() == 4 {
-                            d.notes.push(DeepNote { midi: v[0] as i32, start: v[1] as u64, end: v[2] as u64, amp: v[3] as f32 });
+                        if v.len() >= 4 {
+                            let stem = v.get(4).map_or(STEM_OTHER, |s| *s as usize);
+                            d.notes.push(DeepNote { midi: v[0] as i32, start: v[1] as u64, end: v[2] as u64, amp: v[3] as f32, stem });
                         }
                     }
                 }

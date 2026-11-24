@@ -88,7 +88,16 @@ normally and the Deep delay when Deep is on, so your effects still apply. With t
 closed, an excluded Spotify skips Easy Effects. If something takes the app back, the Deep status
 in the top bar turns red; hover it for what to do.
 
-Turning Deep on switches to the **Deep** preset; turning it off restores Spotify's normal output
+**Choosing what's shown where (Deep mode):**
+- **Piano** (Notes mode): switch the **Vocals**, **Bass** and **Other instruments** parts on or
+  off, take vocal notes from the vocal pitch tracker (most accurate) or the note model, and
+  **Color by** note or by part (part colors are the theme's `[stems]` colors).
+- **Spectrum**, **Spectrogram**, **Oscilloscope** and the Piano's spectrum mode have **Listen to**:
+  the whole mix, or just the vocals, drums, bass or other instruments.
+- Build the layout you want, save it as a preset, and pick it under Settings → Deep mode →
+  **On Deep** (or keep the current layout).
+
+Turning Deep on switches to the **Deep** preset (or the one chosen in Settings); turning it off restores Spotify's normal output
 and your previous preset. Play/pause/skip are heard after the delay. The models live in
 `~/.local/share/visualizer/venv` (about 6 GB; delete the folder to remove them). If the app
 closes unexpectedly, Spotify falls back to its normal output on its own.

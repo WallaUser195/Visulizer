@@ -96,6 +96,8 @@ pub struct NoteEvent {
     pub end_hop: Option<u64>,
     /// 0..1, relative to recent loud notes.
     pub strength: f32,
+    /// Deep mode: the stem the note came from (None = the mix).
+    pub stem: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -442,7 +444,7 @@ impl NoteTracker {
                     a.1 += 1;
                     a.2 = 0;
                 }
-                None => self.active.push((NoteEvent { midi: m, start_hop: hop, end_hop: None, strength: s / norm }, 1, 0)),
+                None => self.active.push((NoteEvent { midi: m, start_hop: hop, end_hop: None, strength: s / norm, stem: None }, 1, 0)),
             }
         }
         let mut finished = Vec::new();

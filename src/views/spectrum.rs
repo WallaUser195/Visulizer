@@ -4,7 +4,7 @@ use egui::{Response, Sense, Ui};
 use serde::{Deserialize, Serialize};
 
 use super::fft::{self, Analyzer};
-use super::{Channel, FreqAxis, FxSettings, ViewCtx, choice, freq_grid, pitch_class, slider};
+use super::{AudioSource, Channel, FreqAxis, FxSettings, ViewCtx, choice, freq_grid, pitch_class, slider};
 use crate::gpu::bars::{Bar, BarBatch};
 use crate::gpu::lines::LineBatch;
 use crate::gpu::{Layer, SceneCallback, size_px};
@@ -29,6 +29,8 @@ pub enum ColorBy {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Spectrum {
+    /// Whole mix, or one Deep mode stem.
+    pub source: AudioSource,
     /// FFT size as a power of two.
     pub fft_log2: u32,
     pub channel: Channel,
@@ -61,6 +63,7 @@ pub struct Spectrum {
 impl Default for Spectrum {
     fn default() -> Self {
         Spectrum {
+            source: AudioSource::Mix,
             fft_log2: 13,
             channel: Channel::Mid,
             style: Style::LineFill,
@@ -150,7 +153,7 @@ impl Spectrum {
         rt.frames.clear();
         let rate = {
             let a = cx.analysis.lock();
-            a.copy_recent(n_fft, &mut rt.frames);
+            a.copy_recent_from(self.source.stem(), n_fft, &mut rt.frames);
             a.rate
         };
         let pts = points(self, size[0] as f32);
@@ -298,6 +301,7 @@ impl Spectrum {
         ui.strong("Spectrum");
         choice(ui, "Style", &mut self.style, &[(Style::LineFill, "Line + fill"), (Style::Line, "Line"), (Style::Fill, "Fill"), (Style::Bars, "Octave bars")]);
         choice(ui, "Color", &mut self.color_by, &[(ColorBy::Height, "Gradient (by height)"), (ColorBy::Note, "Note colors (by pitch)")]);
+        self.source.choice(ui);
         self.channel.choice(ui, true);
         self.axis.choice(ui);
         ui.checkbox(&mut self.auto_gain, "Auto gain").on_hover_text("Follow the song's loudness (Settings in the top bar).");

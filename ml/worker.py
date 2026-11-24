@@ -10,7 +10,7 @@ stdout messages: <u32 json_len> <json> <u32 payload_len> <payload>
 stderr:          log lines
 
 Models: Demucs (htdemucs) stem separation, CREPE vocal pitch on the vocal stem, Basic Pitch
-notes on the non-drum stems, Beat This! beats and downbeats.
+notes on each tonal stem (bass, other, vocals; tagged), Beat This! beats and downbeats.
 """
 
 import json
@@ -204,7 +204,6 @@ def main():
         send({"type": "stems", "start": int(r0), "frames": int(hop_n), "names": sources}, region.tobytes())
 
         vocals = mono[sources.index("vocals")]
-        tonal = mono[[sources.index(s) for s in ("vocals", "other", "bass")]].sum(0)
 
         # ---- Vocal pitch (CREPE on the vocal stem) ----
         t = time.time()
@@ -231,24 +230,27 @@ def main():
             log("crepe failed:", traceback.format_exc())
         timings["crepe"] = time.time() - t
 
-        # ---- Notes (Basic Pitch on everything except drums) ----
+        # ---- Notes (Basic Pitch on each tonal stem, so every note knows its source) ----
         if bp_model is not None:
             t = time.time()
             try:
                 import soundfile as sf
 
-                with tempfile.NamedTemporaryFile(suffix=".wav", dir=shm) as tmp:
-                    sf.write(tmp.name, tonal.float().cpu().numpy(), RATE)
-                    _, _, events = bp_predict(
-                        tmp.name, bp_model, onset_threshold=0.5, frame_threshold=0.3,
-                        minimum_note_length=80, minimum_frequency=40, maximum_frequency=2100,
-                        melodia_trick=True,
-                    )
                 notes = []
-                for (s, e, pitch, amp, _bends) in events:
-                    fs, fe = w0 + int(s * RATE), w0 + int(e * RATE)
-                    if r0 <= fs < r1:
-                        notes.append([int(pitch), int(fs), int(fe), round(float(amp), 3)])
+                # (stem, lowest Hz, highest Hz) — ranges suited to each part.
+                for name, fmin, fmax in (("bass", 30.0, 400.0), ("other", 40.0, 2100.0), ("vocals", 70.0, 1300.0)):
+                    idx = sources.index(name)
+                    with tempfile.NamedTemporaryFile(suffix=".wav", dir=shm) as tmp:
+                        sf.write(tmp.name, mono[idx].float().cpu().numpy(), RATE)
+                        _, _, events = bp_predict(
+                            tmp.name, bp_model, onset_threshold=0.5, frame_threshold=0.3,
+                            minimum_note_length=80, minimum_frequency=fmin, maximum_frequency=fmax,
+                            melodia_trick=True,
+                        )
+                    for (s, e, pitch, amp, _bends) in events:
+                        fs, fe = w0 + int(s * RATE), w0 + int(e * RATE)
+                        if r0 <= fs < r1:
+                            notes.append([int(pitch), int(fs), int(fe), round(float(amp), 3), idx])
                 send({"type": "notes", "start": int(r0), "end": int(r1), "notes": notes})
             except Exception:  # noqa: BLE001
                 log("basic pitch failed:", traceback.format_exc())

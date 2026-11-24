@@ -3,7 +3,7 @@
 use egui::{Response, Sense, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 
-use super::{Channel, FxSettings, ViewCtx, choice, slider, wheel_steps};
+use super::{AudioSource, Channel, FxSettings, ViewCtx, choice, slider, wheel_steps};
 use crate::gpu::lines::LineBatch;
 use crate::gpu::{Layer, SceneCallback, size_px};
 
@@ -21,6 +21,8 @@ pub enum Trigger {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Scope {
+    /// Whole mix, or one Deep mode stem.
+    pub source: AudioSource,
     pub window_ms: f32,
     pub channel: Channel,
     pub trigger: Trigger,
@@ -40,6 +42,7 @@ pub struct Scope {
 impl Default for Scope {
     fn default() -> Self {
         Scope {
+            source: AudioSource::Mix,
             window_ms: 25.0,
             channel: Channel::Mid,
             trigger: Trigger::Rising,
@@ -131,7 +134,7 @@ impl Scope {
                 // Search back up to one window or 50 ms (one period of 20 Hz) for a trigger.
                 let search = n.max(a.rate as usize / 20);
                 self.rt.frames.clear();
-                a.copy_recent(n + search, &mut self.rt.frames);
+                a.copy_recent_from(self.source.stem(), n + search, &mut self.rt.frames);
             }
             a.rate
         };
@@ -221,6 +224,7 @@ impl Scope {
         ui.strong("Oscilloscope");
         slider(ui, "Time window", &mut self.window_ms, 1.0..=200.0, " ms", 1.0);
         slider(ui, "Gain", &mut self.gain_db, -30.0..=40.0, " dB", 1.0);
+        self.source.choice(ui);
         self.channel.choice(ui, true);
         ui.checkbox(&mut self.auto_gain, "Auto gain").on_hover_text("Follow the song's loudness (Settings in the top bar).");
         choice(

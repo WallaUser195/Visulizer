@@ -451,6 +451,17 @@ impl VizApp {
             ui.strong("Deep mode");
             crate::views::slider(ui, "Delay", &mut self.config.deep_delay_secs, 4.0..=12.0, " s", 0.5)
                 .on_hover_text("How far Spotify's audio is delayed in Deep mode. More = models see more ahead. Applies next time Deep mode is turned on.");
+            let current = if self.config.deep_preset.is_empty() { "keep current layout".to_string() } else { self.config.deep_preset.clone() };
+            ui.menu_button(format!("On Deep: {current}"), |ui| {
+                if ui.selectable_label(self.config.deep_preset.is_empty(), "Keep current layout").clicked() {
+                    self.config.deep_preset.clear();
+                }
+                for n in &self.presets.names {
+                    if ui.selectable_label(self.config.deep_preset == *n, format!("Switch to \"{n}\"")).clicked() {
+                        self.config.deep_preset = n.clone();
+                    }
+                }
+            });
         })
         .0
         .on_hover_text("Global settings");
@@ -498,8 +509,9 @@ impl VizApp {
                 Err(e) => self.deep_error = Some(format!("{e:#}")),
             }
             self.deep = Some(self.config.preset.clone());
-            if self.presets.names.iter().any(|n| n == "Deep") {
-                self.apply_preset(ctx, "Deep");
+            let target = self.config.deep_preset.clone();
+            if !target.is_empty() && self.presets.names.iter().any(|n| *n == target) {
+                self.apply_preset(ctx, &target);
             }
         } else if !on && let Some(previous) = self.deep.take() {
             self.audio.set_deep(None);
@@ -510,7 +522,10 @@ impl VizApp {
                 a.ml_tx = None;
                 a.deep.running = false;
             }
-            if let Some(p) = previous {
+            // Go back to the layout from before, if Deep mode switched away from it.
+            if !self.config.deep_preset.is_empty()
+                && let Some(p) = previous
+            {
                 self.apply_preset(ctx, &p);
             }
         }

@@ -208,6 +208,25 @@ impl AnalysisShared {
         h.iter().take(h.len().saturating_sub(lag))
     }
 
+    /// Like `copy_frames`, but from a Deep mode stem when `stem` is given and stems cover the
+    /// range (falls back to the mix otherwise).
+    pub fn copy_frames_from(&self, stem: Option<usize>, from: u64, to: u64, out: &mut Vec<[f32; 2]>) -> u64 {
+        match stem {
+            Some(s) if self.deep.covers(to.saturating_sub(1)) => {
+                let from = from.max(self.oldest_frame());
+                self.deep.copy_stem(s, from, to, out);
+                from
+            }
+            _ => self.copy_frames(from, to, out),
+        }
+    }
+
+    /// `copy_recent` from a stem (see `copy_frames_from`).
+    pub fn copy_recent_from(&self, stem: Option<usize>, n: usize, out: &mut Vec<[f32; 2]>) -> u64 {
+        let now = self.now_frame();
+        self.copy_frames_from(stem, now.saturating_sub(n as u64), now, out)
+    }
+
     /// Append the `n` frames ending at now to `out`. Returns the index of the first frame copied.
     pub fn copy_recent(&self, n: usize, out: &mut Vec<[f32; 2]>) -> u64 {
         let now = self.now_frame();

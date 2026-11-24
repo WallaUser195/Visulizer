@@ -5,7 +5,8 @@ use egui::{Color32, Rect, Response, Sense, Stroke, Ui, pos2};
 use serde::{Deserialize, Serialize};
 
 use super::fft::{self, Analyzer};
-use super::{FxSettings, ViewCtx, is_black_key, midi_to_hz, note_name, slider};
+use super::{AudioSource, FxSettings, ViewCtx, choice, hz_to_midi, is_black_key, midi_to_hz, note_name, slider};
+use crate::ml::{STEM_BASS, STEM_OTHER, STEM_VOCALS};
 use crate::gpu::bars::{Bar, BarBatch};
 use crate::gpu::{Layer, SceneCallback, size_px};
 
@@ -17,10 +18,34 @@ pub enum Mode {
     Spectrum,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VocalNotes {
+    /// Notes cut from the vocal pitch tracker (most accurate pitch).
+    Pitch,
+    /// The note model's vocal notes.
+    Model,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteColor {
+    /// Theme note colors (C, C#, …).
+    Note,
+    /// Theme stem colors (vocals, bass, other).
+    Part,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Piano {
     pub mode: Mode,
+    /// Deep mode layers shown in the roll.
+    pub show_vocals: bool,
+    pub show_bass: bool,
+    pub show_other: bool,
+    pub vocal_notes: VocalNotes,
+    pub color_by: NoteColor,
+    /// Spectrum mode: which audio to fold onto the keys.
+    pub source: AudioSource,
     /// Piano-roll history shown above the keys (Notes mode).
     pub roll_secs: f32,
     /// Note detection sensitivity (Notes mode).
@@ -45,6 +70,12 @@ impl Default for Piano {
     fn default() -> Self {
         Piano {
             mode: Mode::Notes,
+            show_vocals: true,
+            show_bass: true,
+            show_other: true,
+            vocal_notes: VocalNotes::Pitch,
+            color_by: NoteColor::Note,
+            source: AudioSource::Mix,
             roll_secs: 5.0,
             note_sensitivity: 1.0,
             low_key: 28.0, // E1
@@ -105,6 +136,7 @@ impl Piano {
         let n_keys = (high - low + 1) as usize;
         let n_fft = 1usize << self.fft_log2.clamp(12, fft::MAX_LOG2);
 
+        let (color_by, mode) = (self.color_by, self.mode);
         let rt = &mut self.rt;
         if rt.analyzer.as_ref().is_none_or(|a| a.size != n_fft) {
             rt.analyzer = Some(Analyzer::new(n_fft));
@@ -115,7 +147,7 @@ impl Piano {
         rt.frames.clear();
         let rate = {
             let a = cx.analysis.lock();
-            a.copy_recent(n_fft, &mut rt.frames);
+            a.copy_recent_from(self.source.stem(), n_fft, &mut rt.frames);
             a.rate
         };
         let auto = if self.auto_gain { cx.auto_gain_db } else { 0.0 };
@@ -133,23 +165,61 @@ impl Piano {
             // Notes that have started by now; ones that ended after now are still sounding.
             let mut hist = Vec::new();
             let mut on = Vec::new();
-            // Deep mode: notes from the note model (Basic Pitch on the non-drum stems).
+            // Deep mode: notes from the note model, per stem, plus vocals cut from the vocal
+            // pitch tracker. Each layer can be switched off.
             let now_frame = a.now_frame();
-            let deep_notes: Vec<crate::music::NoteEvent> = if a.delay_frames > 0 && a.deep.covers(now_frame) {
+            let deep = a.delay_frames > 0 && a.deep.covers(now_frame);
+            let source: Vec<crate::music::NoteEvent> = if deep {
                 let base = m.base_frame;
                 let to_hop = |f: u64| f.saturating_sub(base) / crate::music::HOP as u64;
-                a.deep
+                let shown = |stem: usize| match stem {
+                    STEM_VOCALS => self.show_vocals && self.vocal_notes == VocalNotes::Model,
+                    STEM_BASS => self.show_bass,
+                    _ => self.show_other,
+                };
+                let mut v: Vec<crate::music::NoteEvent> = a
+                    .deep
                     .notes
                     .iter()
-                    .map(|n| crate::music::NoteEvent { midi: n.midi, start_hop: to_hop(n.start), end_hop: Some(to_hop(n.end)), strength: n.amp.clamp(0.0, 1.0) })
-                    .collect()
+                    .filter(|n| shown(n.stem))
+                    .map(|n| crate::music::NoteEvent {
+                        midi: n.midi,
+                        start_hop: to_hop(n.start),
+                        end_hop: Some(to_hop(n.end)),
+                        strength: n.amp.clamp(0.0, 1.0),
+                        stem: Some(n.stem),
+                    })
+                    .collect();
+                if self.show_vocals && self.vocal_notes == VocalNotes::Pitch {
+                    // Runs of the same note in the vocal pitch, at least 80 ms long.
+                    let pts = &a.deep.vocals;
+                    let mut i = 0;
+                    while i < pts.len() {
+                        let note = |p: &(u64, f32, f32)| (p.1 > 0.0 && p.2 >= 0.5).then(|| hz_to_midi(p.1).round() as i32);
+                        let Some(n) = note(&pts[i]) else {
+                            i += 1;
+                            continue;
+                        };
+                        let mut j = i + 1;
+                        while j < pts.len() && note(&pts[j]) == Some(n) {
+                            j += 1;
+                        }
+                        if j - i >= 8 {
+                            let conf = pts.range(i..j).map(|p| p.2).sum::<f32>() / (j - i) as f32;
+                            v.push(crate::music::NoteEvent {
+                                midi: n,
+                                start_hop: to_hop(pts[i].0),
+                                end_hop: Some(to_hop(pts[j - 1].0 + 480)),
+                                strength: conf,
+                                stem: Some(STEM_VOCALS),
+                            });
+                        }
+                        i = j;
+                    }
+                }
+                v
             } else {
-                Vec::new()
-            };
-            let source: Vec<crate::music::NoteEvent> = if deep_notes.is_empty() {
                 m.note_history.iter().chain(m.notes_on.iter()).copied().collect()
-            } else {
-                deep_notes
             };
             for n in &source {
                 if n.start_hop as f64 > now || n.end_hop.unwrap_or(u64::MAX) < first {
@@ -218,7 +288,7 @@ impl Piano {
                     let end = n.end_hop.map_or(now_hop, |e| e as f64);
                     let y0 = -1.0 + 2.0 * ((now_hop - end) / span) as f32;
                     let y1 = -1.0 + 2.0 * ((now_hop - n.start_hop as f64) / span) as f32;
-                    let mut c = theme.notes[n.midi.rem_euclid(12) as usize].f32();
+                    let mut c = note_color(color_by, n, theme).f32();
                     c[3] *= 0.45 + 0.55 * n.strength.clamp(0.0, 1.0);
                     let pad = 0.08 * (x1 - x0);
                     Some(Bar { rect: [-1.0 + 2.0 * (x0 + pad), y0, -1.0 + 2.0 * (x1 - pad), y1.max(y0 + 2.0 / size[1] as f32)], color: c })
@@ -250,8 +320,13 @@ impl Piano {
         // Keyboard: white keys first, black keys on top.
         let painter = ui.painter_at(rect);
         let outline = Stroke::new(1.0, theme.colors.grid.c32());
+        // Key color: the strongest sounding note on that key decides (note or part color).
+        let key_note = |m: i32| notes_on.iter().filter(|n| n.midi == m).max_by(|a, b| a.strength.total_cmp(&b.strength));
         let lit = |base: Color32, m: i32, t: f32| -> Color32 {
-            let note = theme.notes[m.rem_euclid(12) as usize].c32();
+            let note = match (mode, key_note(m)) {
+                (Mode::Notes, Some(n)) => note_color(color_by, n, theme).c32(),
+                _ => theme.notes[m.rem_euclid(12) as usize].c32(),
+            };
             base.lerp_to_gamma(note, t.powf(1.6))
         };
         for black in [false, true] {
@@ -281,16 +356,39 @@ impl Piano {
         resp
     }
 
+}
+
+fn note_color(color_by: NoteColor, n: &crate::music::NoteEvent, theme: &crate::theme::Theme) -> crate::theme::Color {
+    match (color_by, n.stem) {
+            (NoteColor::Part, Some(STEM_VOCALS)) => theme.stems.vocals,
+            (NoteColor::Part, Some(STEM_BASS)) => theme.stems.bass,
+            (NoteColor::Part, Some(STEM_OTHER)) => theme.stems.other,
+            _ => theme.notes[n.midi.rem_euclid(12) as usize],
+        }
+}
+
+impl Piano {
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("Piano");
         super::choice(ui, "Show", &mut self.mode, &[(Mode::Notes, "Detected notes + roll"), (Mode::Spectrum, "Spectrum on keys")]);
         if self.mode == Mode::Notes {
+            ui.label("Deep mode parts");
+            ui.checkbox(&mut self.show_vocals, "  Vocals");
+            ui.add_enabled_ui(self.show_vocals, |ui| {
+                choice(ui, "    Vocal notes from", &mut self.vocal_notes, &[(VocalNotes::Pitch, "Vocal pitch (most accurate)"), (VocalNotes::Model, "Note model")]);
+            });
+            ui.checkbox(&mut self.show_bass, "  Bass");
+            ui.checkbox(&mut self.show_other, "  Other instruments");
+            choice(ui, "Color by", &mut self.color_by, &[(NoteColor::Note, "Note (C, C#, …)"), (NoteColor::Part, "Part (vocals / bass / other)")]);
             slider(ui, "  Roll length", &mut self.roll_secs, 1.0..=20.0, " s", 0.5);
             slider(ui, "  Note sensitivity", &mut self.note_sensitivity, 0.25..=4.0, "×", 0.05)
                 .on_hover_text("Higher finds quieter notes (and more wrong ones). Lower keeps only the clearest notes.");
         }
         slider(ui, "Lowest key", &mut self.low_key, 21.0..=84.0, "", 1.0).on_hover_text(note_name(self.low_key.round() as i32));
         slider(ui, "Highest key", &mut self.high_key, 48.0..=108.0, "", 1.0).on_hover_text(note_name(self.high_key.round() as i32));
+        if self.mode == Mode::Spectrum {
+            self.source.choice(ui);
+        }
         ui.add_enabled_ui(self.mode == Mode::Spectrum, |ui| ui.checkbox(&mut self.peaks_only, "Strongest notes only"))
             .inner
             .on_hover_text("Light a key only when it's louder than both neighbors.");

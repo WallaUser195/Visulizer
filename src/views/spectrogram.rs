@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt as _;
 
 use super::fft::{self, Analyzer};
-use super::{Channel, FreqAxis, FxSettings, ViewCtx, choice, freq_grid, slider};
+use super::{AudioSource, Channel, FreqAxis, FxSettings, ViewCtx, choice, freq_grid, slider};
 use crate::gpu::{self, FxParams, SCENE_FORMAT, size_px};
 
 /// Time slices kept in the history texture (also the maximum visible width in pixels).
@@ -29,6 +29,8 @@ pub enum Mode {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Spectrogram {
+    /// Whole mix, or one Deep mode stem (e.g. only the vocals).
+    pub source: AudioSource,
     pub fft_log2: u32,
     pub channel: Channel,
     /// Time shown across the view.
@@ -58,6 +60,7 @@ pub struct Spectrogram {
 impl Default for Spectrogram {
     fn default() -> Self {
         Spectrogram {
+            source: AudioSource::Mix,
             fft_log2: 12,
             channel: Channel::Mid,
             window_secs: 10.0,
@@ -165,7 +168,7 @@ impl Spectrogram {
                     let last = rt.next_frame + (a.now_frame() - rt.next_frame) / hop * hop;
                     rt.frames.clear();
                     let start = rt.next_frame.saturating_sub(n_fft as u64);
-                    let first = a.copy_frames(start, last, &mut rt.frames);
+                    let first = a.copy_frames_from(self.source.stem(), start, last, &mut rt.frames);
                     drop(a);
                     let analyzer = rt.analyzer.as_mut().expect("created above");
                     let mut end = rt.next_frame;
@@ -238,6 +241,7 @@ impl Spectrogram {
         ui.checkbox(&mut self.auto_gain, "Auto gain").on_hover_text("Follow the song's loudness (Settings in the top bar).");
         ui.separator();
         slider(ui, "Time window", &mut self.window_secs, 1.0..=60.0, " s", 1.0);
+        self.source.choice(ui);
         self.channel.choice(ui, false);
         self.axis.choice(ui);
         ui.checkbox(&mut self.vertical, "Waterfall (vertical)");

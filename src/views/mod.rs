@@ -322,6 +322,46 @@ pub fn pitch_class(f: f32) -> usize {
     (midi.round() as i64).rem_euclid(12) as usize
 }
 
+/// What audio a view looks at: the whole mix, or (in Deep mode) one separated stem.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioSource {
+    #[default]
+    Mix,
+    Vocals,
+    Drums,
+    Bass,
+    Other,
+}
+
+impl AudioSource {
+    /// Stem index for `AnalysisShared::copy_*_from` (None = the mix).
+    pub fn stem(self) -> Option<usize> {
+        use crate::ml::{STEM_BASS, STEM_DRUMS, STEM_OTHER, STEM_VOCALS};
+        match self {
+            AudioSource::Mix => None,
+            AudioSource::Vocals => Some(STEM_VOCALS),
+            AudioSource::Drums => Some(STEM_DRUMS),
+            AudioSource::Bass => Some(STEM_BASS),
+            AudioSource::Other => Some(STEM_OTHER),
+        }
+    }
+
+    pub fn choice(&mut self, ui: &mut Ui) {
+        choice(
+            ui,
+            "Listen to",
+            self,
+            &[
+                (AudioSource::Mix, "Whole mix"),
+                (AudioSource::Vocals, "Vocals (Deep)"),
+                (AudioSource::Drums, "Drums (Deep)"),
+                (AudioSource::Bass, "Bass (Deep)"),
+                (AudioSource::Other, "Other instruments (Deep)"),
+            ],
+        );
+    }
+}
+
 /// Which channel(s) a view analyzes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Channel {
