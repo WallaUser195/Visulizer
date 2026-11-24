@@ -28,18 +28,28 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 impl Presets {
-    /// Opens the preset folder, seeding it with `defaults` the first time.
+    /// Opens the preset folder. Each default preset is written once, the first time this
+    /// version of the app knows about it; deleting it later sticks.
     pub fn new(dir: PathBuf, defaults: impl FnOnce() -> Vec<(&'static str, Preset)>) -> Self {
         let fresh = !dir.exists();
         if let Err(e) = std::fs::create_dir_all(&dir) {
             log::warn!("cannot create preset dir {}: {e}", dir.display());
         }
+        let record = dir.join(".seeded");
+        let mut seeded: Vec<String> = match std::fs::read_to_string(&record) {
+            Ok(t) => t.lines().map(String::from).collect(),
+            // Folders from before the record existed already got these.
+            Err(_) if !fresh => ["Main", "Minimal", "Studio"].map(String::from).to_vec(),
+            Err(_) => vec![],
+        };
         let mut p = Presets { dir, names: vec![] };
-        if fresh {
-            for (name, preset) in defaults() {
+        for (name, preset) in defaults() {
+            if !seeded.iter().any(|n| n == name) {
                 let _ = p.save(name, &preset);
+                seeded.push(name.to_string());
             }
         }
+        let _ = std::fs::write(&record, seeded.join("\n"));
         p.refresh();
         p
     }

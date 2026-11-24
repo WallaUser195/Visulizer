@@ -6,7 +6,7 @@
 use egui::{Align2, FontId, Response, Sense, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
-use super::{FxSettings, ViewCtx, slider, wheel_steps};
+use super::{FxSettings, ViewCtx, choice, slider, wheel_steps};
 use crate::gpu::lines::LineBatch;
 use crate::gpu::{Layer, SceneCallback, size_px};
 
@@ -23,6 +23,7 @@ pub struct Vectorscope {
     /// History drawn each frame when trails are off; also the minimum drawn with trails.
     pub window_ms: f32,
     pub gain_db: f32,
+    pub auto_gain: bool,
     /// Logarithmic radius: quiet material stays visible.
     pub log_scale: bool,
     pub log_range_db: f32,
@@ -40,6 +41,7 @@ impl Default for Vectorscope {
             style: Style::Lines,
             window_ms: 20.0,
             gain_db: 0.0,
+            auto_gain: true,
             log_scale: false,
             log_range_db: 40.0,
             show_grid: true,
@@ -144,7 +146,7 @@ impl Vectorscope {
 
         let mut layers = Vec::new();
         if rate > 0 && !self.rt.frames.is_empty() {
-            let gain = 10f32.powf(self.gain_db / 20.0);
+            let gain = 10f32.powf((self.gain_db + if self.auto_gain { cx.auto_gain_db } else { 0.0 }) / 20.0);
             let vs = &theme.vectorscope;
             // With trails, each frame adds to the fading earlier ones; steady-state brightness
             // grows with trail time. Scale so a trace looks as bright as `window_ms` of history
@@ -170,7 +172,7 @@ impl Vectorscope {
             }
             layers.push(Layer::Lines(line));
         }
-        let fx = self.fx.params(ui, theme);
+        let fx = self.fx.params(ui, theme, theme.vectorscope.glow);
         ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(plot, SceneCallback { id, size, fx, layers }));
 
         if self.show_correlation {
@@ -202,10 +204,8 @@ impl Vectorscope {
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("Vectorscope");
-        egui::ComboBox::from_id_salt("style").selected_text(format!("Style: {:?}", self.style)).show_ui(ui, |ui| {
-            ui.selectable_value(&mut self.style, Style::Lines, "Lines");
-            ui.selectable_value(&mut self.style, Style::Dots, "Dots");
-        });
+        choice(ui, "Style", &mut self.style, &[(Style::Lines, "Lines"), (Style::Dots, "Dots")]);
+        ui.checkbox(&mut self.auto_gain, "Auto gain").on_hover_text("Follow the song's loudness (Settings in the top bar).");
         slider(ui, "Gain", &mut self.gain_db, -30.0..=40.0, " dB", 1.0);
         slider(ui, "History", &mut self.window_ms, 2.0..=200.0, " ms", 2.0);
         ui.checkbox(&mut self.log_scale, "Logarithmic radius");

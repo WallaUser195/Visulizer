@@ -43,6 +43,22 @@ pub const GRIP_CLEARANCE: f32 = 18.0;
 pub struct ViewCtx<'a> {
     pub theme: &'a Theme,
     pub analysis: &'a Mutex<AnalysisShared>,
+    /// Global loudness-based gain (dB) for views with auto gain on: brings loud and quiet
+    /// songs to a similar visual size. See `analysis::AutoGain`.
+    pub auto_gain_db: f32,
+}
+
+/// A labelled choice shown as a submenu that opens to the side (works inside other menus,
+/// unlike a combo box).
+pub fn choice<T: PartialEq + Copy>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str)]) {
+    let current = options.iter().find(|o| o.0 == *value).map_or("?", |o| o.1);
+    ui.menu_button(format!("{label}: {current}"), |ui| {
+        for (v, name) in options {
+            if ui.selectable_label(*value == *v, *name).clicked() {
+                *value = *v;
+            }
+        }
+    });
 }
 
 pub const KINDS: &[(&str, fn() -> View)] = &[
@@ -170,40 +186,58 @@ pub fn slider(
 #[serde(default)]
 pub struct FxSettings {
     pub glow: bool,
+    /// Multiplies the theme's glow for this module.
+    pub glow_amount: f32,
     /// Phosphor persistence in seconds (scaled by the theme's trail_scale). 0 = no trails.
     pub trails_secs: f32,
 }
 
 impl Default for FxSettings {
     fn default() -> Self {
-        FxSettings { glow: true, trails_secs: 0.0 }
+        FxSettings { glow: true, glow_amount: 1.0, trails_secs: 0.0 }
     }
 }
 
 impl FxSettings {
     pub fn with_trails(trails_secs: f32) -> Self {
-        FxSettings { glow: true, trails_secs }
+        FxSettings { trails_secs, ..Default::default() }
     }
 
-    pub fn params(&self, ui: &Ui, theme: &Theme) -> FxParams {
+    /// `theme_glow`: the theme's per-view-kind glow multiplier (e.g. `theme.scope.glow`).
+    pub fn params(&self, ui: &Ui, theme: &Theme, theme_glow: f32) -> FxParams {
         FxParams {
             trails_secs: self.trails_secs * theme.fx.trail_scale,
             dt: ui.input(|i| i.stable_dt).clamp(0.0, 0.1),
-            glow: if self.glow { theme.fx.glow } else { 0.0 },
+            glow: if self.glow { theme.fx.glow * theme_glow * self.glow_amount } else { 0.0 },
             glow_radius_px: theme.fx.glow_radius * ui.ctx().pixels_per_point(),
         }
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        ui.checkbox(&mut self.glow, "Glow (strength set by theme)");
+        ui.checkbox(&mut self.glow, "Glow");
+        ui.add_enabled_ui(self.glow, |ui| {
+            slider(ui, "  Glow amount", &mut self.glow_amount, 0.0..=3.0, "×", 0.1)
+                .on_hover_text("Multiplies the theme's glow for this module.");
+        });
         slider(ui, "Trails", &mut self.trails_secs, 0.0..=2.0, " s", 0.05);
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FreqAxis {
+    /// Equal width per octave (like a piano keyboard).
     Log,
     Linear,
+    /// Perceptual pitch scale: roughly linear below 1 kHz, logarithmic above.
+    Mel,
+}
+
+fn mel(f: f32) -> f32 {
+    2595.0 * (1.0 + f / 700.0).log10()
+}
+
+fn mel_inv(m: f32) -> f32 {
+    700.0 * (10f32.powf(m / 2595.0) - 1.0)
 }
 
 impl FreqAxis {
@@ -212,6 +246,7 @@ impl FreqAxis {
         match self {
             FreqAxis::Log => (f.max(1.0) / lo).ln() / (hi / lo).ln(),
             FreqAxis::Linear => (f - lo) / (hi - lo),
+            FreqAxis::Mel => (mel(f) - mel(lo)) / (mel(hi) - mel(lo)),
         }
     }
 
@@ -219,14 +254,12 @@ impl FreqAxis {
         match self {
             FreqAxis::Log => lo * (hi / lo).powf(t),
             FreqAxis::Linear => lo + (hi - lo) * t,
+            FreqAxis::Mel => mel_inv(mel(lo) + (mel(hi) - mel(lo)) * t),
         }
     }
 
-    pub fn combo(&mut self, ui: &mut Ui) {
-        egui::ComboBox::from_id_salt("freq_axis").selected_text(format!("Axis: {self:?}")).show_ui(ui, |ui| {
-            ui.selectable_value(self, FreqAxis::Log, "Log");
-            ui.selectable_value(self, FreqAxis::Linear, "Linear");
-        });
+    pub fn choice(&mut self, ui: &mut Ui) {
+        choice(ui, "Axis", self, &[(FreqAxis::Mel, "Mel"), (FreqAxis::Log, "Log (octaves)"), (FreqAxis::Linear, "Linear")]);
     }
 }
 
@@ -277,16 +310,17 @@ impl Channel {
         if self == Channel::Stereo { 2 } else { 1 }
     }
 
-    pub fn combo(&mut self, ui: &mut Ui, allow_stereo: bool) {
-        egui::ComboBox::from_id_salt("channel").selected_text(format!("Channel: {self:?}")).show_ui(ui, |ui| {
-            ui.selectable_value(self, Channel::Mid, "Mid (L+R)");
-            ui.selectable_value(self, Channel::Side, "Side (L−R)");
-            ui.selectable_value(self, Channel::Left, "Left");
-            ui.selectable_value(self, Channel::Right, "Right");
-            if allow_stereo {
-                ui.selectable_value(self, Channel::Stereo, "Left + Right");
-            }
-        });
+    pub fn choice(&mut self, ui: &mut Ui, allow_stereo: bool) {
+        let mut opts = vec![
+            (Channel::Mid, "Mid (L+R)"),
+            (Channel::Side, "Side (L−R)"),
+            (Channel::Left, "Left"),
+            (Channel::Right, "Right"),
+        ];
+        if allow_stereo {
+            opts.push((Channel::Stereo, "Left + Right"));
+        }
+        choice(ui, "Channel", self, &opts);
     }
 }
 
@@ -303,6 +337,9 @@ pub fn freq_grid(
 ) {
     let stroke = egui::Stroke::new(theme.style.line_width, theme.colors.grid.c32());
     let font = egui::FontId::proportional(theme.style.font_size * 0.7);
+    // Labels need about 3 characters of room; skip ones that would overlap the previous.
+    let min_gap = font.size * 2.6;
+    let mut last_label = f32::MIN;
     for &(f, label) in FREQ_GRID {
         if f < lo || f > hi {
             continue;
@@ -311,7 +348,8 @@ pub fn freq_grid(
         if along_x {
             let x = rect.left() + t * rect.width();
             painter.vline(x, rect.y_range(), stroke);
-            if labels {
+            if labels && x - last_label >= min_gap {
+                last_label = x;
                 painter.text(
                     egui::pos2(x + 3.0, rect.bottom() - 2.0),
                     egui::Align2::LEFT_BOTTOM,
@@ -323,7 +361,9 @@ pub fn freq_grid(
         } else {
             let y = rect.bottom() - t * rect.height();
             painter.hline(rect.x_range(), y, stroke);
-            if labels {
+            let pos = rect.bottom() - y;
+            if labels && pos - last_label >= font.size * 1.2 {
+                last_label = pos;
                 painter.text(
                     egui::pos2(rect.left() + 3.0, y - 1.0),
                     egui::Align2::LEFT_BOTTOM,

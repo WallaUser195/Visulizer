@@ -278,6 +278,8 @@ pub struct WaveformTheme {
     pub rms_color: Color,
     pub rms_mix: f32,
     pub center_line: Color,
+    /// Multiplies [fx] glow for this kind of view.
+    pub glow: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -289,6 +291,8 @@ pub struct SpectrumTheme {
     pub line_width: f32,
     pub fill_alpha: f32,
     pub peak: Color,
+    /// Multiplies [fx] glow for this kind of view.
+    pub glow: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -296,6 +300,8 @@ pub struct SpectrumTheme {
 pub struct SpectrogramTheme {
     /// Quiet → loud. Transparent low end lets the module background show through.
     pub colormap: Gradient,
+    /// Multiplies [fx] glow for this kind of view.
+    pub glow: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -304,6 +310,8 @@ pub struct ScopeTheme {
     /// Trace color for mono modes (L/R modes use colors.left / colors.right).
     pub color: Color,
     pub line_width: f32,
+    /// Multiplies [fx] glow for this kind of view.
+    pub glow: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -313,6 +321,8 @@ pub struct VectorscopeTheme {
     pub line_width: f32,
     /// Brightness of each trace segment; overlapping traces add up.
     pub intensity: f32,
+    /// Multiplies [fx] glow for this kind of view.
+    pub glow: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

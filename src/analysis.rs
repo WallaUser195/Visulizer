@@ -112,7 +112,30 @@ pub struct LoudnessControl {
     pub auto_reset_silence_secs: f32,
 }
 
+/// Settings for the global loudness-based auto gain (written by the app from config).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AutoGainConfig {
+    /// Songs at this loudness get 0 dB; louder songs are turned down, quieter ones up.
+    pub target_lufs: f32,
+    /// How quickly the gain moves (seconds).
+    pub speed_secs: f32,
+    /// Largest boost or cut (dB).
+    pub max_db: f32,
+    /// Follow short-term loudness (last 3 s) instead of the whole song so far.
+    pub follow_short_term: bool,
+}
+
+impl Default for AutoGainConfig {
+    fn default() -> Self {
+        AutoGainConfig { target_lufs: -14.0, speed_secs: 2.0, max_db: 18.0, follow_short_term: false }
+    }
+}
+
 pub struct AnalysisShared {
+    /// Current global auto gain in dB (see `AutoGainConfig`).
+    pub auto_gain_db: f32,
+    pub auto_gain_cfg: AutoGainConfig,
     pub rate: u32,
     /// Total number of blocks ever pushed (absolute index of the next block).
     pub total: u64,
@@ -129,6 +152,8 @@ pub struct AnalysisShared {
 impl AnalysisShared {
     pub fn new() -> Self {
         AnalysisShared {
+            auto_gain_db: 0.0,
+            auto_gain_cfg: AutoGainConfig::default(),
             rate: 0,
             total: 0,
             frames: 0,
@@ -349,6 +374,17 @@ impl LoudnessMeter {
             l.history.pop_front();
         }
         l.history.push_back((momentary, short_term));
+
+        // Auto gain: per song (integrated, once there's enough of it) or following short-term.
+        // Holds its value through silence so pauses don't pump the visuals up.
+        let (integrated, since) = (l.integrated, l.since_reset);
+        let cfg = s.auto_gain_cfg.clone();
+        let basis = if cfg.follow_short_term || since < 6.0 || integrated <= LUFS_FLOOR + 1.0 { short_term } else { integrated };
+        if momentary > -50.0 && basis > LUFS_FLOOR + 1.0 {
+            let want = (cfg.target_lufs - basis).clamp(-cfg.max_db, cfg.max_db);
+            let k = 1.0 - (-(dt as f32) / cfg.speed_secs.max(0.1)).exp();
+            s.auto_gain_db += (want - s.auto_gain_db) * k;
+        }
     }
 
     fn reset(&mut self, l: &mut Loudness) {

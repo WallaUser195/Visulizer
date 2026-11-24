@@ -17,11 +17,18 @@ pub struct Config {
     pub source: SourceSel,
     /// The preset the current layout came from, if any.
     pub preset: Option<String>,
+    /// Global loudness-based auto gain used by views that enable it.
+    pub auto_gain: crate::analysis::AutoGainConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: crate::theme::ROOT_THEME.into(), source: SourceSel::default(), preset: None }
+        Config {
+            theme: crate::theme::ROOT_THEME.into(),
+            source: SourceSel::default(),
+            preset: None,
+            auto_gain: Default::default(),
+        }
     }
 }
 
@@ -75,5 +82,20 @@ pub fn write(serialized: &(String, String)) {
         if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, d.join(name))) {
             log::warn!("saving {name}: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrips_through_toml() {
+        let mut c = Config::default();
+        c.preset = Some("Main".into());
+        c.auto_gain.target_lufs = -10.0;
+        let text = toml::to_string_pretty(&c).expect("serializes");
+        let back: Config = toml::from_str(&text).expect("parses");
+        assert_eq!(back, c, "{text}");
     }
 }

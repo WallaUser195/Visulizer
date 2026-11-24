@@ -3,7 +3,7 @@
 use egui::{Response, Sense, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 
-use super::{Channel, FxSettings, ViewCtx, slider, wheel_steps};
+use super::{Channel, FxSettings, ViewCtx, choice, slider, wheel_steps};
 use crate::gpu::lines::LineBatch;
 use crate::gpu::{Layer, SceneCallback, size_px};
 
@@ -25,6 +25,7 @@ pub struct Scope {
     /// The trigger looks at a low-passed copy of the signal; lower = locks to bass notes.
     pub trigger_filter_hz: f32,
     pub gain_db: f32,
+    pub auto_gain: bool,
     pub show_grid: bool,
     pub fx: FxSettings,
     #[serde(skip)]
@@ -40,6 +41,7 @@ impl Default for Scope {
             trigger_level: 0.0,
             trigger_filter_hz: 250.0,
             gain_db: 0.0,
+            auto_gain: true,
             show_grid: true,
             fx: FxSettings::with_trails(0.06),
             rt: Runtime::default(),
@@ -129,7 +131,7 @@ impl Scope {
         if rate > 0 && !self.rt.frames.is_empty() {
             let n = ((self.window_ms / 1000.0 * rate as f32) as usize).clamp(2, self.rt.frames.len());
             let start = self.find_trigger(n, rate);
-            let gain = 10f32.powf(self.gain_db / 20.0);
+            let gain = 10f32.powf((self.gain_db + if self.auto_gain { cx.auto_gain_db } else { 0.0 }) / 20.0);
             let window = &self.rt.frames[start..(start + n).min(self.rt.frames.len())];
             let cols = size[0] as usize;
             for c in 0..self.channel.count() {
@@ -171,7 +173,7 @@ impl Scope {
                 layers.push(Layer::Lines(line));
             }
         }
-        let fx = self.fx.params(ui, theme);
+        let fx = self.fx.params(ui, theme, theme.scope.glow);
         ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(rect, SceneCallback { id, size, fx, layers }));
 
         let since = (now - self.rt.gain_shown_at) as f32;
@@ -194,11 +196,9 @@ impl Scope {
         ui.strong("Oscilloscope");
         slider(ui, "Time window", &mut self.window_ms, 1.0..=200.0, " ms", 1.0);
         slider(ui, "Gain", &mut self.gain_db, -30.0..=40.0, " dB", 1.0);
-        self.channel.combo(ui, true);
-        egui::ComboBox::from_id_salt("trigger").selected_text(format!("Trigger: {:?}", self.trigger)).show_ui(ui, |ui| {
-            ui.selectable_value(&mut self.trigger, Trigger::Rising, "Rising edge");
-            ui.selectable_value(&mut self.trigger, Trigger::Off, "Off (free-running)");
-        });
+        self.channel.choice(ui, true);
+        ui.checkbox(&mut self.auto_gain, "Auto gain").on_hover_text("Follow the song's loudness (Settings in the top bar).");
+        choice(ui, "Trigger", &mut self.trigger, &[(Trigger::Rising, "Rising edge"), (Trigger::Off, "Off (free-running)")]);
         ui.add_enabled_ui(self.trigger == Trigger::Rising, |ui| {
             slider(ui, "  Level", &mut self.trigger_level, -0.5..=0.5, "", 0.01);
             slider(ui, "  Trigger filter", &mut self.trigger_filter_hz, 20.0..=5000.0, " Hz", 10.0);

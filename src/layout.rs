@@ -234,7 +234,9 @@ pub enum Interaction {
     #[default]
     None,
     Dragging(u64),
-    Placing(View),
+    /// Choosing where to put a module. `restore`: it came from somewhere (a popped-out
+    /// window), so cancelling docks it at the right edge instead of discarding it.
+    Placing { view: View, restore: bool },
 }
 
 enum Action {
@@ -243,6 +245,8 @@ enum Action {
     Duplicate(u64),
     PopOut(u64),
     DockBack(u64),
+    /// Dock a popped-out module back, letting the user pick where.
+    DockBackPlace(u64),
 }
 
 #[derive(Default)]
@@ -332,6 +336,12 @@ impl LayoutUi {
                         layout.place(m, Target::Edge(Side::Right));
                     }
                 }
+                Action::DockBackPlace(id) => {
+                    if let Some(m) = layout.take(id) {
+                        self.interaction = Interaction::Placing { view: m.view, restore: true };
+                        ui.ctx().send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                    }
+                }
             }
         }
 
@@ -346,7 +356,7 @@ impl LayoutUi {
                 let title = layout.modules().iter().find(|m| m.id == *id).map_or("Module", |m| m.view.title());
                 (Some(*id), title)
             }
-            Interaction::Placing(v) => (None, v.title()),
+            Interaction::Placing { view, .. } => (None, view.title()),
         };
         let (cancel, done) = ui.input(|i| {
             let cancel = i.key_pressed(egui::Key::Escape) || i.pointer.secondary_clicked();
@@ -354,6 +364,10 @@ impl LayoutUi {
             (cancel, done)
         });
         if cancel {
+            if let Interaction::Placing { view, restore: true } = std::mem::take(&mut self.interaction) {
+                let id = layout.next_id();
+                layout.place(Module { id, view }, Target::Edge(Side::Right));
+            }
             self.interaction = Interaction::None;
             return;
         }
@@ -416,7 +430,7 @@ impl LayoutUi {
             Stroke::new(1.0, c.accent.c32()),
             StrokeKind::Inside,
         );
-        painter.text(pop_rect.center(), Align2::CENTER_CENTER, "⬈ Pop out", font.clone(), c.text.c32());
+        painter.text(pop_rect.center(), Align2::CENTER_CENTER, "Pop out", font.clone(), c.text.c32());
 
         if let Some(p) = pointer {
             let hint = if dragged.is_some() {
@@ -432,6 +446,9 @@ impl LayoutUi {
         }
 
         if done {
+            if target.is_none() && matches!(self.interaction, Interaction::Placing { restore: true, .. }) {
+                return; // clicked outside any target: keep waiting for a real spot
+            }
             let interaction = std::mem::take(&mut self.interaction);
             let Some(t) = target else { return };
             match interaction {
@@ -445,7 +462,7 @@ impl LayoutUi {
                         }
                     }
                 }
-                Interaction::Placing(view) => {
+                Interaction::Placing { view, .. } => {
                     let id = layout.next_id();
                     layout.place(Module { id, view }, t);
                 }
@@ -566,8 +583,10 @@ fn draw_module(m: &mut Module, rect: Rect, ui: &mut Ui, cx: &ViewCtx, actions: &
             c.text_dim.c32(),
         );
     }
-    if resp.drag_started() && !floating {
-        actions.push(Action::StartDrag(m.id));
+    if resp.drag_started() {
+        // From a popped-out window the drag can't cross into the main window (Wayland keeps
+        // the pointer in the source window), so it switches the main window to placing mode.
+        actions.push(if floating { Action::DockBackPlace(m.id) } else { Action::StartDrag(m.id) });
     }
     egui::Popup::menu(&resp).show(|ui| {
         ui.set_min_width(160.0);
@@ -576,8 +595,8 @@ fn draw_module(m: &mut Module, rect: Rect, ui: &mut Ui, cx: &ViewCtx, actions: &
             actions.push(Action::Duplicate(m.id));
         }
         if floating {
-            if ui.button("Dock back").clicked() {
-                actions.push(Action::DockBack(m.id));
+            if ui.button("Dock back…").on_hover_text("Then click where it should go in the main window").clicked() {
+                actions.push(Action::DockBackPlace(m.id));
             }
         } else if ui.button("Pop out").clicked() {
             actions.push(Action::PopOut(m.id));

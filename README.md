@@ -10,15 +10,16 @@ cargo run --release
 
 | Where | Action |
 |---|---|
-| Top bar | Pick the source (app, output, input), preset, theme; **Add view** places a new module |
+| Top bar | Pick the source (app, output, input), preset, theme; **Add view** places a new module; **Settings** (right) holds global auto gain |
 | Module grip (⠿, top-left) | **Drag** to move: drop on a module's edge to split beside it, its center to swap, a window edge to span that side, or **Pop out** for its own window. **Click** for the module menu (settings, duplicate, pop out / dock back, remove) |
-| Right-click a module | Its settings |
+| Grip in a popped-out window | **Drag** it (or menu → **Dock back…**), then click where it should go in the main window |
+| Right-click a module | Its settings (choices open as side submenus) |
 | Gap between modules | Drag to resize, double-click to reset to 50/50 |
 | Placing a new module | Click to drop, **Esc** or right-click to cancel |
 | Any settings slider | Scroll to adjust (Shift: finer steps) |
 | Over a waveform, oscilloscope or vectorscope | Scroll to change its gain (Shift: 0.1 dB steps) |
 | Peak meter | Click to reset the clip lights |
-| Loudness | Click to reset the integrated measurement (also resets itself in the silence between songs) |
+| Loudness | Click to reset the integrated measurement (also resets itself in the silence between songs); hover a readout for what it means |
 | Keys **1–9** | Switch to preset 1–9 (alphabetical order, numbers shown in the preset menu) |
 
 Closing a popped-out window docks the module back into the main window.
@@ -32,7 +33,17 @@ VU meter (analog needles) · Loudness (EBU R128: momentary, short-term, integrat
 Every view's settings include **Glow** (strength comes from the theme) and **Trails** (phosphor
 persistence; the theme's `trail_scale` multiplies it).
 
-Default presets: **1 Main** (waveform + meter), **2 Minimal**, **3 Studio** (all analysis views).
+**Auto gain** (on by default in waveform, spectrum, spectrogram, oscilloscope, vectorscope) turns
+loud songs down and quiet ones up, based on each song's loudness (LUFS), so visuals stay readable.
+Settings → Auto gain sets the target and speed. Meters always show true levels.
+
+The spectrogram defaults to **Loudest sounds only** + **Peaks only**: each moment is judged
+against its own loudest frequency, and only spectral peaks are drawn, so notes show as sharp lines.
+Switch to "Everything" for a classic spectrogram. Frequency axes default to **Mel**; "Log" gives
+piano-like equal octaves.
+
+Default presets (alphabetical = hotkey order): **Debug** (every view), **Main** (waveform + meter),
+**Minimal**, **Studio** (analysis views). New default presets are added once; deleting one sticks.
 
 ## Files (`~/.config/visualizer/`)
 

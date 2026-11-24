@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt as _;
 
 use super::fft::{self, Analyzer};
-use super::{Channel, FreqAxis, FxSettings, ViewCtx, freq_grid, slider};
+use super::{Channel, FreqAxis, FxSettings, ViewCtx, choice, freq_grid, slider};
 use crate::gpu::{self, FxParams, SCENE_FORMAT, size_px};
 
 /// Time slices kept in the history texture (also the maximum visible width in pixels).
@@ -17,6 +17,14 @@ const SLICES: usize = 4096;
 /// Must match DB_FLOOR in the shader.
 const DB_FLOOR: f32 = -140.0;
 const MAX_LOG2: u32 = 14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    /// Levels against a fixed dB range.
+    Absolute,
+    /// Each moment relative to its own loudest frequency: only the prominent sounds show.
+    Loudest,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +42,14 @@ pub struct Spectrogram {
     /// Waterfall: time runs top → bottom instead of right → left.
     pub vertical: bool,
     pub show_grid: bool,
+    pub mode: Mode,
+    /// "Loudest only": how far below each moment's loudest sound is still shown.
+    pub focus_db: f32,
+    /// Keep only spectral peaks (local maxima): notes become sharp lines.
+    pub peaks_only: bool,
+    /// Contrast curve; above 1 darkens the quiet end.
+    pub contrast: f32,
+    pub auto_gain: bool,
     pub fx: FxSettings,
     #[serde(skip)]
     rt: Runtime,
@@ -45,7 +61,7 @@ impl Default for Spectrogram {
             fft_log2: 12,
             channel: Channel::Mid,
             window_secs: 10.0,
-            axis: FreqAxis::Log,
+            axis: FreqAxis::Mel,
             min_hz: 30.0,
             max_hz: 16_000.0,
             db_min: -100.0,
@@ -53,7 +69,12 @@ impl Default for Spectrogram {
             slope_db_oct: 3.0,
             vertical: false,
             show_grid: true,
-            fx: FxSettings { glow: false, trails_secs: 0.0 },
+            mode: Mode::Loudest,
+            focus_db: 30.0,
+            peaks_only: true,
+            contrast: 1.5,
+            auto_gain: true,
+            fx: FxSettings::default(),
             rt: Runtime::default(),
         }
     }
@@ -78,6 +99,26 @@ impl Clone for Runtime {
     fn clone(&self) -> Self {
         Runtime::default()
     }
+}
+
+/// Encode one slice as RGBA8: R = level, G = level relative to the slice's loudest bin (with
+/// slope applied), B = 255 on spectral peaks (local maxima).
+fn encode_slice(mags: &[f32], bin_hz: f32, slope: f32) -> Vec<u8> {
+    let enc = |d: f32| (((d - DB_FLOOR) / -DB_FLOOR).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let sloped: Vec<f32> = mags
+        .iter()
+        .enumerate()
+        .map(|(i, d)| d + slope * ((i.max(1) as f32 * bin_hz) / 1000.0).log2())
+        .collect();
+    // Loudest bin above 20 Hz decides what "loud" means for this moment.
+    let first = (20.0 / bin_hz).ceil() as usize;
+    let max = sloped.iter().skip(first).copied().fold(f32::MIN, f32::max);
+    let mut out = Vec::with_capacity(mags.len() * 4);
+    for i in 0..mags.len() {
+        let peak = i > 0 && i + 1 < mags.len() && mags[i] >= mags[i - 1] && mags[i] >= mags[i + 1];
+        out.extend_from_slice(&[enc(mags[i]), enc(sloped[i] - max), if peak { 255 } else { 0 }, 255]);
+    }
+    out
 }
 
 impl Spectrogram {
@@ -135,10 +176,7 @@ impl Spectrogram {
                             pcm.push(idx.and_then(|i| rt.frames.get(i)).map_or(0.0, |fr| self.channel.sample(*fr, 0)));
                         }
                         analyzer.magnitudes_db(pcm.into_iter(), &mut rt.mags);
-                        let row: Vec<u8> = rt.mags[..bins]
-                            .iter()
-                            .map(|d| (((d - DB_FLOOR) / -DB_FLOOR).clamp(0.0, 1.0) * 255.0).round() as u8)
-                            .collect();
+                        let row = encode_slice(&rt.mags[..bins], rate as f32 / n_fft as f32, self.slope_db_oct);
                         rt.head = (rt.head + 1) % SLICES as u32;
                         rt.filled = (rt.filled + 1).min(SLICES as u32);
                         slices.push((rt.head, row));
@@ -162,14 +200,23 @@ impl Spectrogram {
             db_min: self.db_min,
             db_max: self.db_max.max(self.db_min + 1.0),
             slope: self.slope_db_oct,
-            log_axis: (self.axis == FreqAxis::Log) as u32,
+            gain_db: if self.auto_gain { cx.auto_gain_db } else { 0.0 },
+            focus_db: self.focus_db.max(1.0),
+            contrast: self.contrast.max(0.1),
+            axis: match self.axis {
+                FreqAxis::Linear => 0,
+                FreqAxis::Log => 1,
+                FreqAxis::Mel => 2,
+            },
             vertical: self.vertical as u32,
+            mode: (self.mode == Mode::Loudest) as u32,
+            peaks: self.peaks_only as u32,
             grad_count,
-            _pad: [0; 2],
+            freq_px: (if self.vertical { size[0] } else { size[1] }).max(1) as f32,
             grad_colors,
             grad_pos,
         };
-        let fx = self.fx.params(ui, theme);
+        let fx = self.fx.params(ui, theme, theme.spectrogram.glow);
         let cb = SpecCallback { id, size, fx, bins: bins as u32, epoch: rt.epoch, slices, u };
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, cb));
         // Labels on top of the image.
@@ -181,9 +228,18 @@ impl Spectrogram {
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("Spectrogram");
+        choice(ui, "Show", &mut self.mode, &[(Mode::Loudest, "Loudest sounds only"), (Mode::Absolute, "Everything (absolute levels)")]);
+        if self.mode == Mode::Loudest {
+            slider(ui, "  Focus", &mut self.focus_db, 6.0..=80.0, " dB", 3.0)
+                .on_hover_text("How far below each moment's loudest sound is still shown. Smaller = sharper.");
+        }
+        ui.checkbox(&mut self.peaks_only, "Peaks only (sharp note lines)");
+        slider(ui, "Contrast", &mut self.contrast, 0.3..=4.0, "", 0.1);
+        ui.checkbox(&mut self.auto_gain, "Auto gain").on_hover_text("Follow the song's loudness (Settings in the top bar).");
+        ui.separator();
         slider(ui, "Time window", &mut self.window_secs, 1.0..=60.0, " s", 1.0);
-        self.channel.combo(ui, false);
-        self.axis.combo(ui);
+        self.channel.choice(ui, false);
+        self.axis.choice(ui);
         ui.checkbox(&mut self.vertical, "Waterfall (vertical)");
         let mut log2 = self.fft_log2 as f32;
         slider(ui, "FFT size (2^n)", &mut log2, fft::MIN_LOG2 as f32..=MAX_LOG2 as f32, "", 1.0)
@@ -221,10 +277,15 @@ struct SpecU {
     db_min: f32,
     db_max: f32,
     slope: f32,
-    log_axis: u32,
+    gain_db: f32,
+    focus_db: f32,
+    contrast: f32,
+    axis: u32,
     vertical: u32,
+    mode: u32,
+    peaks: u32,
     grad_count: u32,
-    _pad: [u32; 2],
+    freq_px: f32,
     grad_colors: [[f32; 4]; 8],
     grad_pos: [[f32; 4]; 2],
 }
@@ -321,7 +382,7 @@ impl egui_wgpu::CallbackTrait for SpecCallback {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -352,7 +413,7 @@ impl egui_wgpu::CallbackTrait for SpecCallback {
                     aspect: wgpu::TextureAspect::All,
                 },
                 data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.bins), rows_per_image: Some(1) },
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.bins * 4), rows_per_image: Some(1) },
                 wgpu::Extent3d { width: self.bins, height: 1, depth_or_array_layers: 1 },
             );
         }

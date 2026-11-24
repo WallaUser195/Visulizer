@@ -55,10 +55,32 @@ fn default_presets() -> Vec<(&'static str, Preset)> {
             split(Axis::Column, 0.4, leaf(5, View::Vu(Default::default())), leaf(6, View::Loudness(Default::default()))),
         ),
     );
+    // Every view, for checking that everything works.
+    let column3 = |a, b, c| split(Axis::Column, 0.333, a, split(Axis::Column, 0.5, b, c));
+    let debug = split(
+        Axis::Row,
+        0.4,
+        column3(
+            leaf(1, View::Waveform(Default::default())),
+            leaf(2, View::Spectrum(Default::default())),
+            leaf(3, View::Spectrogram(Default::default())),
+        ),
+        split(
+            Axis::Row,
+            0.5,
+            split(Axis::Column, 0.5, leaf(4, View::Scope(Default::default())), leaf(5, View::Vectorscope(Default::default()))),
+            column3(
+                leaf(6, View::Meter(Default::default())),
+                leaf(7, View::Vu(Default::default())),
+                leaf(8, View::Loudness(Default::default())),
+            ),
+        ),
+    );
     vec![
         ("Main", Preset { layout: default_layout(), theme: None }),
         ("Minimal", Preset { layout: Layout::single(View::Waveform(minimal)), theme: None }),
         ("Studio", Preset { layout: Layout { root: Some(*studio), floating: vec![] }, theme: None }),
+        ("Debug", Preset { layout: Layout { root: Some(*debug), floating: vec![] }, theme: None }),
     ]
 }
 
@@ -232,13 +254,27 @@ impl VizApp {
         let mut load: Option<String> = None;
         let mut save_as: Option<String> = None;
         let mut delete = false;
-        let resp = egui::ComboBox::from_id_salt("preset").width(140.0).selected_text(label).show_ui(ui, |ui| {
-            ui.set_min_width(240.0);
+        let button = ui.button(format!("{label}      ")).on_hover_text("Presets: keys 1–9 switch between them");
+        // Drop-down arrow, drawn (the bundled font has no arrow glyph).
+        let r = button.rect;
+        let c = r.right_center() - egui::vec2(12.0, 0.0);
+        let col = self.themes.current.colors.text_dim.c32();
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![c + egui::vec2(-4.0, -2.0), c + egui::vec2(4.0, -2.0), c + egui::vec2(0.0, 3.0)],
+            col,
+            egui::Stroke::NONE,
+        ));
+        // Stays open while typing a name; closes on a click outside or after loading a preset.
+        egui::Popup::from_toggle_button_response(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+            ui.set_min_width(260.0);
             for (i, n) in self.presets.names.iter().enumerate() {
                 let key = if i < 9 { format!("{}   ", i + 1) } else { "     ".into() };
                 let active = self.config.preset.as_deref() == Some(n);
                 if ui.selectable_label(active, format!("{key}{n}")).clicked() {
                     load = Some(n.clone());
+                    ui.close();
                 }
             }
             ui.separator();
@@ -265,7 +301,6 @@ impl VizApp {
                 }
             }
         });
-        resp.response.on_hover_text("Presets: keys 1–9 switch between them");
         if let Some(n) = load {
             self.apply_preset(ui.ctx(), &n);
         }
@@ -297,8 +332,31 @@ impl VizApp {
             self.set_theme(ui.ctx(), &n);
         }
         if let Some(err) = &self.themes.error {
-            ui.label(RichText::new("⚠ theme error").color(colors.warn.c32())).on_hover_text(err);
+            ui.label(RichText::new("Theme error").color(colors.warn.c32())).on_hover_text(err);
         }
+    }
+
+    fn settings_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Settings", |ui| {
+            ui.set_min_width(300.0);
+            ui.strong("Auto gain");
+            ui.label(
+                RichText::new("Views with Auto gain on follow each song's loudness, so loud and quiet songs look alike.")
+                    .small()
+                    .color(self.themes.current.colors.text_dim.c32()),
+            );
+            let g = &mut self.config.auto_gain;
+            crate::views::slider(ui, "Target", &mut g.target_lufs, -30.0..=-6.0, " LUFS", 1.0)
+                .on_hover_text("Songs this loud get no change. Spotify plays at about −14.");
+            crate::views::slider(ui, "Speed", &mut g.speed_secs, 0.2..=10.0, " s", 0.2);
+            crate::views::slider(ui, "Max change", &mut g.max_db, 0.0..=30.0, " dB", 1.0);
+            ui.checkbox(&mut g.follow_short_term, "Follow moment to moment")
+                .on_hover_text("Off: one gain per song (keeps quiet and loud parts of a song different). On: follows the last 3 seconds.");
+            let now = self.analysis.shared.lock().auto_gain_db;
+            ui.label(format!("Current: {now:+.1} dB"));
+        })
+        .response
+        .on_hover_text("Settings");
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -315,7 +373,7 @@ impl VizApp {
                             let id = self.layout.next_id();
                             self.layout.root = Some(Node::Leaf(Module { id, view: make() }));
                         } else {
-                            self.layout_ui.interaction = crate::layout::Interaction::Placing(make());
+                            self.layout_ui.interaction = crate::layout::Interaction::Placing { view: make(), restore: false };
                         }
                         ui.close();
                     }
@@ -326,6 +384,7 @@ impl VizApp {
                     ui.close();
                 }
             });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.settings_menu(ui));
         });
     }
 
@@ -360,7 +419,12 @@ impl eframe::App for VizApp {
         ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, c.grid.c32()));
 
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(c.panel.c32())).show(ui, |ui| {
-            let cx = ViewCtx { theme: &self.themes.current, analysis: &self.analysis.shared };
+            let auto_gain_db = {
+                let mut a = self.analysis.shared.lock();
+                a.auto_gain_cfg = self.config.auto_gain.clone();
+                a.auto_gain_db
+            };
+            let cx = ViewCtx { theme: &self.themes.current, analysis: &self.analysis.shared, auto_gain_db };
             self.layout_ui.show(&mut self.layout, ui, &cx);
         });
 

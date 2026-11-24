@@ -44,6 +44,7 @@ gap           = 6.0
 padding       = 4.0
 
 [waveform]
+glow = 1.0
 # Colors the waveform by loudness (used when a view's color mode is "Level").
 gradient    = ["#2ac3de", "#7aa2f7@0.45", "#bb9af7@0.75", "#f7768e"]
 # The inner RMS band is mixed toward this color by rms_mix (0 = same as peak, 1 = solid rms_color).
@@ -52,6 +53,7 @@ rms_mix     = 0.35
 center_line = "#ffffff1a"
 
 [spectrum]
+glow = 1.2
 # Fill gradient from the bottom of the view to the top.
 gradient   = ["#2ac3de", "#7aa2f7@0.4", "#bb9af7@0.7", "#f7768e"]
 line       = "#c0caf5"
@@ -60,13 +62,16 @@ fill_alpha = 0.45
 peak       = "#ffffff4d"
 
 [spectrogram]
+glow = 0.5
 colormap = ["#0b0e1400", "#1a1f4b@0.2", "#3d59a1@0.4", "#7aa2f7@0.58", "#bb9af7@0.74", "#f7768e@0.88", "#ffe2e8"]
 
 [scope]
+glow = 0.7
 color      = "#9ece6a"
 line_width = 1.5
 
 [vectorscope]
+glow = 0.6
 color      = "#73daca"
 line_width = 1.2
 intensity  = 0.35
@@ -93,7 +98,8 @@ integrated = "#9ece6a"
 target     = "#e0af68"
 
 [fx]
-# Glow: a soft bloom around bright drawing (views can switch it off individually).
+# Glow: a soft bloom around bright drawing. Each view kind above has its own `glow` multiplier,
+# and each module can scale or disable it in its settings.
 glow        = 0.35
 glow_radius = 8.0
 # Multiplies each view's trail time (phosphor persistence). 0 = no trails anywhere.

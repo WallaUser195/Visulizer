@@ -7,7 +7,7 @@ use egui::{Response, Sense, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt as _;
 
-use super::{FxSettings, ViewCtx, slider, wheel_steps};
+use super::{FxSettings, ViewCtx, choice, slider, wheel_steps};
 use crate::gpu::{self, FxParams, SCENE_FORMAT, size_px};
 use crate::analysis::{BLOCK, CH_L, CH_MID, CH_R};
 
@@ -38,11 +38,8 @@ pub struct Waveform {
     pub show_rms: bool,
     /// Manual gain. Scroll over the waveform to change it.
     pub gain_db: f32,
-    /// Automatically scale so the recent RMS level sits at `auto_target_db`.
+    /// Add the global loudness-based auto gain (similar size for loud and quiet songs).
     pub auto_gain: bool,
-    pub auto_target_db: f32,
-    /// How quickly auto gain follows changes in level (seconds).
-    pub auto_speed_secs: f32,
     /// Bar width and gap between bars, in physical pixels.
     pub bar_px: f32,
     pub gap_px: f32,
@@ -54,7 +51,6 @@ pub struct Waveform {
 
 #[derive(Clone, Debug, Default)]
 struct Runtime {
-    auto_db: f32,
     /// Time of the last gain change, for the on-screen gain readout.
     gain_shown_at: f64,
 }
@@ -67,9 +63,7 @@ impl Default for Waveform {
             color_mode: ColorMode::Level,
             show_rms: true,
             gain_db: 0.0,
-            auto_gain: false,
-            auto_target_db: -12.0,
-            auto_speed_secs: 2.0,
+            auto_gain: true,
             bar_px: 1.0,
             gap_px: 0.0,
             show_center: true,
@@ -80,10 +74,6 @@ impl Default for Waveform {
 }
 
 const MAX_COLS: usize = 4096;
-/// Auto gain never boosts or cuts by more than this.
-const AUTO_LIMIT_DB: f32 = 30.0;
-/// RMS measurement window for auto gain.
-const AUTO_WINDOW_SECS: f64 = 3.0;
 
 impl Waveform {
     pub fn ui(&mut self, ui: &mut Ui, cx: &ViewCtx, id: u64) -> Response {
@@ -92,7 +82,6 @@ impl Waveform {
             return resp;
         }
         let now = ui.input(|i| i.time);
-        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
 
         // Scroll over the waveform: gain ±1 dB per notch (Shift: ±0.1 dB).
         let (steps, fine) = wheel_steps(ui, &resp);
@@ -112,7 +101,6 @@ impl Waveform {
         };
 
         let mut data = Vec::with_capacity(cols * series.len());
-        let mut recent_rms: Option<f32> = None;
         {
             let a = cx.analysis.lock();
             if a.rate == 0 {
@@ -143,32 +131,11 @@ impl Waveform {
                         });
                     }
                 }
-                if self.auto_gain {
-                    let n = (AUTO_WINDOW_SECS * a.blocks_per_sec()) as u64;
-                    let (mut ss, mut count) = (0.0f32, 0usize);
-                    for b in a.range(a.total.saturating_sub(n), a.total) {
-                        ss += b.sumsq[CH_MID];
-                        count += 1;
-                    }
-                    if count > 0 {
-                        recent_rms = Some((ss / (count * BLOCK) as f32).sqrt());
-                    }
-                }
             }
         }
 
-        // Auto gain: ease toward the gain that puts recent RMS at the target level.
-        // Near-silence (pauses, fades) holds the current gain instead of boosting noise.
-        if self.auto_gain {
-            if let Some(rms) = recent_rms.filter(|r| *r > 1e-4) {
-                let want = (self.auto_target_db - 20.0 * rms.log10()).clamp(-AUTO_LIMIT_DB, AUTO_LIMIT_DB);
-                let k = 1.0 - (-dt / self.auto_speed_secs.max(0.05)).exp();
-                self.rt.auto_db += (want - self.rt.auto_db) * k;
-            }
-        } else {
-            self.rt.auto_db = 0.0;
-        }
-        let total_gain_db = self.gain_db + self.rt.auto_db;
+        let auto_db = if self.auto_gain { cx.auto_gain_db } else { 0.0 };
+        let total_gain_db = self.gain_db + auto_db;
 
         // Lanes in NDC (y up). A little vertical padding keeps full-scale peaks off the edges.
         let pad = 0.94;
@@ -212,7 +179,7 @@ impl Waveform {
         };
         let instances = data.len() as u32;
         let size = size_px(rect, ppp);
-        let fx = self.fx.params(ui, theme);
+        let fx = self.fx.params(ui, theme, theme.waveform.glow);
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
             WaveCallback { id, size, fx, uniforms, data, instances },
@@ -223,7 +190,7 @@ impl Waveform {
         let alpha = if resp.hovered() { 1.0 } else { (1.5 - since).clamp(0.0, 1.0) };
         if alpha > 0.0 && (total_gain_db.abs() > 0.05 || since < 1.5) {
             let text = if self.auto_gain {
-                format!("Gain {:+.1} dB (auto {:+.1})", total_gain_db, self.rt.auto_db)
+                format!("Gain {:+.1} dB (auto {:+.1})", total_gain_db, auto_db)
             } else {
                 format!("Gain {:+.1} dB", total_gain_db)
             };
@@ -243,32 +210,10 @@ impl Waveform {
         slider(ui, "Time window", &mut self.window_secs, 0.1..=60.0, " s", 0.5);
         slider(ui, "Gain", &mut self.gain_db, -30.0..=40.0, " dB", 1.0);
         ui.checkbox(&mut self.auto_gain, "Auto gain")
-            .on_hover_text("Scales the waveform so tracks of different loudness look similar in size.");
-        ui.add_enabled_ui(self.auto_gain, |ui| {
-            slider(ui, "  Target RMS", &mut self.auto_target_db, -30.0..=-3.0, " dB", 1.0);
-            slider(ui, "  Speed", &mut self.auto_speed_secs, 0.1..=10.0, " s", 0.5);
-        });
+            .on_hover_text("Follow the song's loudness so loud and quiet songs look similar (Settings in the top bar).");
         ui.separator();
-        egui::ComboBox::from_id_salt("layout")
-            .selected_text(match self.layout {
-                Layout::Split => "Split (L / R)",
-                Layout::Overlay => "Overlay",
-                Layout::Mid => "Mid (mono)",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.layout, Layout::Split, "Split (L / R)");
-                ui.selectable_value(&mut self.layout, Layout::Overlay, "Overlay");
-                ui.selectable_value(&mut self.layout, Layout::Mid, "Mid (mono)");
-            });
-        egui::ComboBox::from_id_salt("color")
-            .selected_text(match self.color_mode {
-                ColorMode::Level => "Color: level",
-                ColorMode::Channel => "Color: channel",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.color_mode, ColorMode::Level, "Level gradient");
-                ui.selectable_value(&mut self.color_mode, ColorMode::Channel, "Channel colors");
-            });
+        choice(ui, "Layout", &mut self.layout, &[(Layout::Split, "Split (L / R)"), (Layout::Overlay, "Overlay"), (Layout::Mid, "Mid (mono)")]);
+        choice(ui, "Color", &mut self.color_mode, &[(ColorMode::Level, "Level gradient"), (ColorMode::Channel, "Channel colors")]);
         ui.checkbox(&mut self.show_rms, "RMS band");
         ui.checkbox(&mut self.show_center, "Center line");
         slider(ui, "Bar width", &mut self.bar_px, 1.0..=16.0, " px", 1.0);

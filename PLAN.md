@@ -99,6 +99,16 @@ Notes from Phase 1:
 - Idea for later: Spotify's MPRIS (D-Bus) gives track changes and titles. Use it to reset loudness
   per song, show the song title, or switch presets per track.
 
+### v0.3 feedback round ✅
+- [x] Settings choices as side submenus (combo boxes don't work inside egui menus)
+- [x] Preset menu is a popup that stays open while typing a name
+- [x] Global loudness-based auto gain (per song by default; Settings menu) in all visual views
+- [x] Spectrogram "loudest sounds only" + "peaks only" + contrast; Mel axis (default)
+- [x] Per-view-kind glow in themes + per-module glow amount
+- [x] Pop-out → dock back by placing; Debug preset; loudness tooltips, bars at the bottom
+- Later: identify a song's level/character up front (MPRIS track change + loudness) to switch
+  settings or presets automatically.
+
 ### Phase 2 — Musical DSP
 - [ ] Constant-Q spectrum with piano keyboard overlay (2–3)
 - [ ] Chromagram (2), key detection (2–3)

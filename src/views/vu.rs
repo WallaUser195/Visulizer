@@ -4,7 +4,7 @@
 use egui::{Align2, FontId, Pos2, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
-use super::{GRIP_CLEARANCE, ViewCtx, slider};
+use super::{GRIP_CLEARANCE, ViewCtx, choice, slider};
 use crate::analysis::{BLOCK, CH_L, CH_MID, CH_R};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,10 +174,7 @@ impl Vu {
         ui.strong("VU meter");
         slider(ui, "0 VU =", &mut self.reference_dbfs, -30.0..=0.0, " dBFS", 1.0)
             .on_hover_text("Level that reads 0 VU. −18 dBFS is the common digital reference; raise it for loud masters.");
-        egui::ComboBox::from_id_salt("dials").selected_text(format!("{:?}", self.dials)).show_ui(ui, |ui| {
-            ui.selectable_value(&mut self.dials, Dials::Stereo, "Stereo (L / R)");
-            ui.selectable_value(&mut self.dials, Dials::Mono, "Mono");
-        });
+        choice(ui, "Dials", &mut self.dials, &[(Dials::Stereo, "Stereo (L / R)"), (Dials::Mono, "Mono")]);
         slider(ui, "Response", &mut self.response_ms, 50.0..=1000.0, " ms", 25.0);
         slider(ui, "Damping", &mut self.damping, 0.4..=1.5, "", 0.05);
         if ui.button("Reset to defaults").clicked() {

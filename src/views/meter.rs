@@ -3,7 +3,7 @@
 use egui::{Color32, FontId, Mesh, Pos2, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
-use super::{GRIP_CLEARANCE, ViewCtx, slider};
+use super::{GRIP_CLEARANCE, ViewCtx, choice, slider};
 use crate::analysis::{BLOCK, CH_L, CH_R};
 use crate::theme::Gradient;
 
@@ -265,15 +265,7 @@ impl Meter {
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("Peak meter");
-        egui::ComboBox::from_id_salt("ballistics")
-            .selected_text(match self.ballistics {
-                Ballistics::Digital => "Ballistics: digital peak",
-                Ballistics::Ppm => "Ballistics: PPM",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.ballistics, Ballistics::Digital, "Digital peak (instant)");
-                ui.selectable_value(&mut self.ballistics, Ballistics::Ppm, "PPM (integrating)");
-            });
+        choice(ui, "Ballistics", &mut self.ballistics, &[(Ballistics::Digital, "Digital peak (instant)"), (Ballistics::Ppm, "PPM (integrating)")]);
         ui.add_enabled_ui(self.ballistics == Ballistics::Ppm, |ui| {
             slider(ui, "  Integration", &mut self.ppm_attack_ms, 0.5..=50.0, " ms", 0.5);
         });

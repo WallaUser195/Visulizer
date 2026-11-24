@@ -4,7 +4,7 @@ use egui::{Response, Sense, Ui};
 use serde::{Deserialize, Serialize};
 
 use super::fft::{self, Analyzer};
-use super::{Channel, FreqAxis, FxSettings, ViewCtx, freq_grid, pitch_class, slider};
+use super::{Channel, FreqAxis, FxSettings, ViewCtx, choice, freq_grid, pitch_class, slider};
 use crate::gpu::bars::{Bar, BarBatch};
 use crate::gpu::lines::LineBatch;
 use crate::gpu::{Layer, SceneCallback, size_px};
@@ -51,6 +51,8 @@ pub struct Spectrum {
     pub peak_hold_secs: f32,
     pub peak_release_db_per_s: f32,
     pub show_grid: bool,
+    /// Shift levels by the global loudness-based auto gain.
+    pub auto_gain: bool,
     pub fx: FxSettings,
     #[serde(skip)]
     rt: Runtime,
@@ -63,7 +65,7 @@ impl Default for Spectrum {
             channel: Channel::Mid,
             style: Style::LineFill,
             color_by: ColorBy::Height,
-            axis: FreqAxis::Log,
+            axis: FreqAxis::Mel,
             min_hz: 20.0,
             max_hz: 20_000.0,
             db_min: -90.0,
@@ -77,6 +79,7 @@ impl Default for Spectrum {
             peak_hold_secs: 1.0,
             peak_release_db_per_s: 20.0,
             show_grid: true,
+            auto_gain: true,
             fx: FxSettings::default(),
             rt: Runtime::default(),
         }
@@ -164,6 +167,7 @@ impl Spectrum {
         }
 
         let channels = self.channel.count();
+        let auto_db = if self.auto_gain { cx.auto_gain_db } else { 0.0 };
         let mut values: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
         if rate > 0 && !rt.frames.is_empty() {
             let bin_hz = rate as f32 / n_fft as f32;
@@ -177,7 +181,7 @@ impl Spectrum {
                     .iter()
                     .map(|&(f0, f1, _, _)| {
                         let fc = (f0 * f1).sqrt();
-                        fft::span_db(&rt.mags, bin_hz, f0, f1) + self.slope_db_oct * (fc / 1000.0).log2()
+                        fft::span_db(&rt.mags, bin_hz, f0, f1) + self.slope_db_oct * (fc / 1000.0).log2() + auto_db
                     })
                     .collect();
             }
@@ -285,30 +289,18 @@ impl Spectrum {
             }
         }
 
-        let fx = self.fx.params(ui, theme);
+        let fx = self.fx.params(ui, theme, theme.spectrum.glow);
         ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(rect, SceneCallback { id, size, fx, layers }));
         resp
     }
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("Spectrum");
-        egui::ComboBox::from_id_salt("style").selected_text(format!("Style: {:?}", self.style)).show_ui(ui, |ui| {
-            ui.selectable_value(&mut self.style, Style::LineFill, "Line + fill");
-            ui.selectable_value(&mut self.style, Style::Line, "Line");
-            ui.selectable_value(&mut self.style, Style::Fill, "Fill");
-            ui.selectable_value(&mut self.style, Style::Bars, "Octave bars");
-        });
-        egui::ComboBox::from_id_salt("color_by")
-            .selected_text(match self.color_by {
-                ColorBy::Height => "Color: gradient",
-                ColorBy::Note => "Color: note colors",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.color_by, ColorBy::Height, "Gradient (by height)");
-                ui.selectable_value(&mut self.color_by, ColorBy::Note, "Note colors (by pitch)");
-            });
-        self.channel.combo(ui, true);
-        self.axis.combo(ui);
+        choice(ui, "Style", &mut self.style, &[(Style::LineFill, "Line + fill"), (Style::Line, "Line"), (Style::Fill, "Fill"), (Style::Bars, "Octave bars")]);
+        choice(ui, "Color", &mut self.color_by, &[(ColorBy::Height, "Gradient (by height)"), (ColorBy::Note, "Note colors (by pitch)")]);
+        self.channel.choice(ui, true);
+        self.axis.choice(ui);
+        ui.checkbox(&mut self.auto_gain, "Auto gain").on_hover_text("Follow the song's loudness (Settings in the top bar).");
         if self.style == Style::Bars {
             slider(ui, "Bands per octave", &mut self.bands_per_octave, 1.0..=24.0, "", 1.0);
             slider(ui, "Bar gap", &mut self.bar_gap_px, 0.0..=8.0, " px", 1.0);

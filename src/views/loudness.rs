@@ -34,6 +34,14 @@ impl Default for LoudnessView {
     }
 }
 
+const HELP: [&str; 5] = [
+    "Loudness of the last 0.4 seconds, in LUFS.",
+    "Loudness of the last 3 seconds, in LUFS.",
+    "Loudness of the whole song so far, in LUFS. Spotify plays songs at about −14.",
+    "Loudness range: how much the loudness varies over the song, in LU. Low = heavily compressed.",
+    "Highest true (inter-sample) peak since the reset, in dBTP. Above −1 can distort once encoded.",
+];
+
 fn fmt_lufs(v: f32) -> String {
     if v <= LUFS_FLOOR + 0.05 { "–".into() } else { format!("{v:.1}") }
 }
@@ -60,6 +68,7 @@ impl LoudnessView {
 
         // Readouts: label above value. Fonts and labels shrink to fit narrow modules.
         let tp = l.true_peak_max[0].max(l.true_peak_max[1]);
+        // (long label, short label, value, color, explanation)
         let readouts: [(&str, &str, String, Color32); 5] = [
             ("MOMENTARY", "M", fmt_lufs(l.momentary), lt.momentary.c32()),
             ("SHORT-TERM", "S", fmt_lufs(l.short_term), lt.short_term.c32()),
@@ -75,9 +84,12 @@ impl LoudnessView {
         let row_h = fs * 0.9 + big.size + 6.0;
         for (i, (label, short, value, col)) in readouts.iter().enumerate() {
             let x = area.left() + col_w * (i as f32 + 0.5);
-            let label = if short_labels { *short } else { *label };
-            painter.text(pos2(x, area.top()), Align2::CENTER_TOP, label, small.clone(), dim);
+            let shown = if short_labels { *short } else { *label };
+            painter.text(pos2(x, area.top()), Align2::CENTER_TOP, shown, small.clone(), dim);
             painter.text(pos2(x, area.top() + fs * 0.9), Align2::CENTER_TOP, value, big.clone(), *col);
+            let cell = Rect::from_min_size(pos2(x - col_w * 0.5, area.top()), vec2(col_w, row_h));
+            ui.interact(cell, ui.scope_id().with(("loudness_help", i)), Sense::hover())
+                .on_hover_text(format!("{label}\n{}", HELP[i]));
         }
         let mins = l.since_reset / 60.0;
         let info = if short_labels {
@@ -90,9 +102,9 @@ impl LoudnessView {
             cx.analysis.lock().loudness_ctl.reset_requested = true;
         }
 
-        // Bars for momentary and short-term, with target marker.
-        let bars_top = area.top() + row_h + fs + 4.0;
+        // Bars for momentary and short-term along the bottom, with a target marker.
         let bar_h = (fs * 0.7).max(6.0);
+        let bars_top = area.bottom() - 2.0 * bar_h - 4.0;
         let to_t = |v: f32| ((v - self.scale_min) / -self.scale_min).clamp(0.0, 1.0);
         let track = theme.meter.track.c32();
         let radius = theme.style.corner_radius * 0.5;
@@ -102,22 +114,30 @@ impl LoudnessView {
             let fill = Rect::from_min_size(r.min, vec2(r.width() * to_t(v), r.height()));
             painter.rect_filled(fill, radius, col);
         }
-        let bars_bottom = bars_top + 2.0 * (bar_h + 4.0);
         let tx = area.left() + area.width() * to_t(self.target_lufs);
-        painter.vline(tx, bars_top - 2.0..=bars_bottom - 2.0, Stroke::new(2.0, lt.target.c32()));
+        painter.vline(tx, bars_top - 2.0..=area.bottom(), Stroke::new(2.0, lt.target.c32()));
+        let graph_top = area.top() + row_h + fs + 4.0;
+        let graph_bottom = bars_top - 8.0;
 
         // History graph.
         if self.show_graph {
-            let g = Rect::from_min_max(pos2(area.left(), bars_bottom + 6.0), area.max);
+            let g = Rect::from_min_max(pos2(area.left(), graph_top), pos2(area.right(), graph_bottom));
             if g.height() > 30.0 {
                 let grid = Stroke::new(theme.style.line_width, c.grid.c32());
                 let y_of = |v: f32| g.bottom() - to_t(v) * g.height();
+                // Grid every 6 LU; labels only as often as they fit.
+                let step_px = g.height() * 6.0 / -self.scale_min;
+                let label_every = (small.size * 1.3 / step_px).ceil().max(1.0) as i32;
                 let mut d = 0.0;
+                let mut k = 0;
                 while d >= self.scale_min {
                     let y = y_of(d);
                     painter.hline(g.x_range(), y, grid);
-                    painter.text(pos2(g.left() + 2.0, y - 1.0), Align2::LEFT_BOTTOM, format!("{d:.0}"), small.clone(), dim);
+                    if k % label_every == 0 {
+                        painter.text(pos2(g.left() + 2.0, y - 1.0), Align2::LEFT_BOTTOM, format!("{d:.0}"), small.clone(), dim);
+                    }
                     d -= 6.0;
+                    k += 1;
                 }
                 painter.hline(g.x_range(), y_of(self.target_lufs), Stroke::new(1.5, lt.target.c32().gamma_multiply(0.8)));
                 if l.integrated > LUFS_FLOOR {
