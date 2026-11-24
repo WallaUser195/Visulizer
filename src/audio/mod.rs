@@ -96,6 +96,8 @@ pub struct AudioShared {
     pub channels: u32,
     /// Deep mode's delay when it's on.
     pub deep_delay: Option<f32>,
+    /// Deep mode routing problem to show the user (e.g. EasyEffects took the app back).
+    pub deep_conflict: Option<String>,
 }
 
 pub enum Command {

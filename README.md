@@ -81,6 +81,13 @@ models run on the GPU and every view still lines up with what you hear:
 - **Basic Pitch** finds notes in everything except drums (**Piano** roll)
 - **Beat This!** finds beats and the real first beat of each bar (**Beat** view)
 
+**With Easy Effects:** Easy Effects moves every app it processes back to itself, so it would undo
+Deep mode's routing. Exclude Spotify in Easy Effects (its app list). While the visualizer is open
+it then routes Spotify itself: Spotify → visualizer → Easy Effects → output, with no delay
+normally and the Deep delay when Deep is on, so your effects still apply. With the visualizer
+closed, an excluded Spotify skips Easy Effects. If something takes the app back, the Deep status
+in the top bar turns red; hover it for what to do.
+
 Turning Deep on switches to the **Deep** preset; turning it off restores Spotify's normal output
 and your previous preset. Play/pause/skip are heard after the delay. The models live in
 `~/.local/share/visualizer/venv` (about 6 GB; delete the folder to remove them). If the app

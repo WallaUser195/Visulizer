@@ -536,13 +536,20 @@ impl VizApp {
                 let a = self.analysis.shared.lock();
                 (a.deep.status.clone(), a.deep.load)
             };
-            let text = match &self.deep_error {
+            let conflict = self.audio.shared.lock().deep_conflict.clone();
+            let text = match self.deep_error.as_ref().or(conflict.as_ref()) {
                 Some(e) => e.clone(),
                 None if status == "Running" => format!("models {:.0}% busy", load / 2.0 * 100.0),
                 None => status,
             };
-            let col = if self.deep_error.is_some() || text.starts_with("Error") { colors.clip.c32() } else { colors.text_dim.c32() };
-            ui.label(RichText::new(text).small().color(col));
+            let problem = self.deep_error.is_some() || conflict.is_some() || text.starts_with("Error");
+            let col = if problem { colors.clip.c32() } else { colors.text_dim.c32() };
+            if problem {
+                // Long explanations go in the tooltip; the bar shows a short version.
+                ui.label(RichText::new("Deep mode can't route the audio — hover").small().color(col)).on_hover_text(text);
+            } else {
+                ui.label(RichText::new(text).small().color(col));
+            }
         }
     }
 

@@ -19,6 +19,10 @@ use super::deep::{self, Deep};
 use super::{AudioShared, Command, NodeClass, NodeInfo, SourceSel, StreamStatus};
 use crate::analysis::AnalysisMsg;
 
+/// EasyEffects' sink. If present, Deep mode plays into it (so effects still apply) and hands
+/// the app back to it afterwards.
+const EASYEFFECTS_SINK: &str = "easyeffects_sink";
+
 /// Our own capture node's name, so we can hide it from the source list.
 const OUR_NODE_NAME: &str = "visualizer-capture";
 /// Ring capacity in f32 samples (interleaved stereo). About 1.3 s at 48 kHz.
@@ -57,7 +61,10 @@ struct State {
     repaint: Box<dyn Fn()>,
     /// PipeWire's "default" metadata: used to move streams (like pavucontrol does).
     metadata: Option<pw::metadata::Metadata>,
+    _metadata_listener: Option<pw::metadata::MetadataListener>,
     deep: Option<Deep>,
+    /// Deep mode's delay while it's on.
+    deep_delay: Option<f32>,
 }
 
 pub(super) fn run(
@@ -82,7 +89,9 @@ pub(super) fn run(
         analysis_tx,
         repaint,
         metadata: None,
+        _metadata_listener: None,
         deep: None,
+        deep_delay: None,
     }));
     state.borrow_mut().reconcile();
 
@@ -95,7 +104,25 @@ pub(super) fn run(
                 let Some(props) = g.props else { return };
                 if g.type_ == ObjectType::Metadata && props.get("metadata.name") == Some("default") {
                     match registry.bind::<pw::metadata::Metadata, _>(g) {
-                        Ok(m) => state.borrow_mut().metadata = Some(m),
+                        Ok(m) => {
+                            // Watch for something else re-routing a stream we moved (EasyEffects'
+                            // "process all output streams" does this immediately).
+                            let st = state.clone();
+                            let listener = m
+                                .add_listener_local()
+                                .property(move |subject, key, _type, value| {
+                                    if key == Some("target.object")
+                                        && let Ok(mut s) = st.try_borrow_mut()
+                                    {
+                                        s.on_target_changed(subject, value);
+                                    }
+                                    0
+                                })
+                                .register();
+                            let mut s = state.borrow_mut();
+                            s.metadata = Some(m);
+                            s._metadata_listener = Some(listener);
+                        }
                         Err(e) => log::warn!("cannot bind default metadata: {e}"),
                     }
                     return;
@@ -134,9 +161,31 @@ pub(super) fn run(
     });
 
     mainloop.run();
-    state.borrow_mut().set_deep(None);
+    state.borrow_mut().stop_router();
     state.borrow_mut().disconnect();
     Ok(())
+}
+
+/// Whether EasyEffects (Flatpak or native) has `app` on its output exclusion list.
+fn easyeffects_excludes(app: &str) -> bool {
+    let Some(home) = dirs::home_dir() else { return false };
+    let files = [
+        home.join(".var/app/com.github.wwmm.easyeffects/config/easyeffects/db/easyeffectsrc"),
+        home.join(".config/easyeffects/db/easyeffectsrc"),
+    ];
+    files.iter().filter_map(|f| std::fs::read_to_string(f).ok()).any(|text| {
+        let mut in_outputs = false;
+        text.lines().any(|line| {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_outputs = line == "[StreamOutputs]";
+            }
+            in_outputs
+                && line
+                    .strip_prefix("blocklist=")
+                    .is_some_and(|list| list.split(',').any(|a| a.trim().eq_ignore_ascii_case(app)))
+        })
+    })
 }
 
 fn parse_node(id: u32, props: &spa::utils::dict::DictRef) -> Option<NodeInfo> {
@@ -219,38 +268,74 @@ impl State {
     }
 
     fn set_deep(&mut self, delay: Option<f32>) {
-        match delay {
-            Some(d) if self.deep.is_none() => {
-                // Analysis now comes from our sink, not the tap.
-                self.disconnect();
-                match deep::start(&self.core, d, &self.analysis_tx) {
-                    Ok(deep) => self.deep = Some(deep),
-                    Err(e) => self.set_status(StreamStatus::Error(format!("Deep mode: {e:#}"))),
-                }
-            }
-            None => {
-                if let Some(mut d) = self.deep.take() {
-                    // Hand the moved streams back to the default output, then remove our nodes.
-                    if let Some(md) = &self.metadata {
-                        for id in &d.moved {
-                            md.set_property(*id, "target.object", None, None);
-                        }
-                    }
-                    d.stop();
-                    log::info!("deep mode off");
-                }
-            }
-            _ => {}
-        }
-        {
-            let mut s = self.shared.lock();
-            s.deep_delay = self.deep.as_ref().map(|d| d.delay_secs);
-            if self.deep.is_some() {
-                s.rate = deep::RATE;
-                s.channels = 2;
-            }
-        }
+        self.deep_delay = delay;
         self.reconcile();
+    }
+
+    /// Route the selected app through the visualizer? Always in Deep mode; otherwise only when
+    /// the app is excluded in Easy Effects (then the visualizer passes it on to Easy Effects,
+    /// since Easy Effects won't accept it directly).
+    fn want_router(&self) -> bool {
+        let SourceSel::App { name } = &self.selection else { return false };
+        self.deep_delay.is_some() || (self.easyeffects().is_some() && easyeffects_excludes(name))
+    }
+
+    fn start_router(&mut self) {
+        // Analysis now comes from our sink, not the tap.
+        self.disconnect();
+        let ee = self.easyeffects().map(|n| n.serial.to_string());
+        match deep::start(&self.core, self.deep_delay.unwrap_or(0.0), &self.analysis_tx, ee) {
+            Ok(deep) => self.deep = Some(deep),
+            Err(e) => self.set_status(StreamStatus::Error(format!("Routing: {e:#}"))),
+        }
+    }
+
+    fn stop_router(&mut self) {
+        if let Some(mut d) = self.deep.take() {
+            // Hand the moved streams back (to Easy Effects if it's running; it decides whether
+            // to take them), then remove our nodes.
+            let ee = self.easyeffects().map(|n| n.serial.to_string());
+            if let Some(md) = &self.metadata {
+                for id in &d.moved {
+                    match &ee {
+                        Some(serial) => md.set_property(*id, "target.object", Some("Spa:Id"), Some(serial)),
+                        None => md.set_property(*id, "target.object", None, None),
+                    }
+                }
+            }
+            d.stop();
+            log::info!("routing through the visualizer stopped");
+        }
+    }
+
+    fn easyeffects(&self) -> Option<&NodeInfo> {
+        self.nodes.values().find(|n| n.node_name == EASYEFFECTS_SINK)
+    }
+
+    /// A stream's routing target changed. If it's one we moved onto the Deep sink and something
+    /// else moved it away, don't fight: report it so the user can fix the conflict.
+    fn on_target_changed(&mut self, subject: u32, value: Option<&str>) {
+        let Some(deep) = self.deep.as_mut() else { return };
+        let Some(ours) = deep.sink_serial else { return };
+        if !deep.moved.contains(&subject) || value == Some(ours.to_string().as_str()) {
+            return;
+        }
+        let by_ee = self.nodes.values().any(|n| n.node_name == EASYEFFECTS_SINK && Some(n.serial.to_string().as_str()) == value);
+        let app = match &self.selection {
+            SourceSel::App { name } => name.clone(),
+            _ => "the app".into(),
+        };
+        let msg = if by_ee {
+            format!(
+                "EasyEffects took {app} back. In Easy Effects, exclude {app} from processing (its app list); Deep mode will then send it through Easy Effects itself."
+            )
+        } else {
+            format!("Something moved {app} off the Deep mode sink.")
+        };
+        log::warn!("{msg}");
+        deep.conflict = Some(msg);
+        self.shared.lock().deep_conflict = deep.conflict.clone();
+        (self.repaint)();
     }
 
     /// Deep mode: keep the selected app's streams pointed at our sink.
@@ -272,17 +357,38 @@ impl State {
             if !deep.moved.contains(id) {
                 md.set_property(*id, "target.object", Some("Spa:Id"), Some(&serial.to_string()));
                 deep.moved.push(*id);
-                log::info!("deep mode: moved node {id} onto the delay sink");
+                log::info!("routing: moved node {id} onto the visualizer sink");
             }
         }
         deep.moved.retain(|id| self.nodes.contains_key(id));
-        let status = if targets.is_empty() { StreamStatus::Waiting(label) } else { StreamStatus::Streaming(format!("{label} (Deep)")) };
+        let status = if targets.is_empty() { StreamStatus::Waiting(label) } else { StreamStatus::Streaming(label) };
+        if deep.conflict.is_none() {
+            self.shared.lock().deep_conflict = None;
+        }
         self.shared.lock().status = status;
         (self.repaint)();
     }
 
     fn reconcile(&mut self) {
-        if self.deep.is_some() {
+        let want = self.want_router();
+        if want && self.deep.is_none() {
+            self.start_router();
+        } else if !want && self.deep.is_some() {
+            self.stop_router();
+        }
+        {
+            let mut s = self.shared.lock();
+            s.deep_delay = self.deep_delay;
+            if self.deep.is_some() {
+                s.rate = deep::RATE;
+                s.channels = 2;
+            }
+        }
+        if let Some(d) = self.deep.as_mut() {
+            let want_delay = self.deep_delay.unwrap_or(0.0);
+            if (d.delay_secs - want_delay).abs() > 1e-3 {
+                d.set_delay(want_delay);
+            }
             self.reconcile_deep();
             return;
         }

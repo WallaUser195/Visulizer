@@ -3,6 +3,10 @@
 //! through a fixed delay, so heavy analysis (stem separation, models) can look a few seconds
 //! "ahead" of what you hear and still be on time.
 //!
+//! The same routing also runs with no delay while Deep mode is off, when the app is excluded
+//! in Easy Effects: Easy Effects then can't take it, so the visualizer passes it on to Easy
+//! Effects itself (Spotify → visualizer → Easy Effects → output).
+//!
 //! The delay line only plays when it holds a full delay's worth of audio. When the source
 //! pauses, playback pauses with it and the held audio continues on resume, so the delay never
 //! drifts.
@@ -25,6 +29,8 @@ pub const OUT_NAME: &str = "visualizer_deep_out";
 /// Fixed graph format for Deep mode, so the delay is exact.
 pub const RATE: u32 = 48_000;
 const RING_SAMPLES: usize = 1 << 17;
+/// Smallest delay (frames): one generous graph cycle, so pass-through never starves.
+const MIN_DELAY: usize = 1024;
 
 struct DelayLine {
     buf: VecDeque<[f32; 2]>,
@@ -65,6 +71,7 @@ struct OutData {
 }
 
 pub struct Deep {
+    line: Rc<RefCell<DelayLine>>,
     // Listeners before streams: they must be dropped first.
     _sink_listener: pw::stream::StreamListener<SinkData>,
     sink: pw::stream::StreamRc,
@@ -74,10 +81,23 @@ pub struct Deep {
     pub sink_serial: Option<u64>,
     /// Stream nodes we redirected onto the sink (to restore later).
     pub moved: Vec<u32>,
+    /// Set when another program moved a stream back off our sink.
+    pub conflict: Option<String>,
     pub delay_secs: f32,
 }
 
 impl Deep {
+    /// Change the delay. Shortening it drops the backlog (jumps toward live); lengthening it
+    /// pauses output until enough audio has built up.
+    pub fn set_delay(&mut self, secs: f32) {
+        let frames = ((secs * RATE as f32) as usize).max(MIN_DELAY);
+        let mut line = self.line.borrow_mut();
+        line.delay = frames;
+        let excess = line.buf.len().saturating_sub(frames);
+        line.buf.drain(..excess);
+        self.delay_secs = secs;
+    }
+
     pub fn stop(&mut self) {
         let _ = self.out.disconnect();
         let _ = self.sink.disconnect();
@@ -104,8 +124,15 @@ fn format_pod() -> Result<Vec<u8>> {
         .into_inner())
 }
 
-pub fn start(core: &pw::core::CoreRc, delay_secs: f32, analysis_tx: &crossbeam_channel::Sender<AnalysisMsg>) -> Result<Deep> {
-    let line = Rc::new(RefCell::new(DelayLine { buf: VecDeque::new(), delay: (delay_secs * RATE as f32) as usize }));
+/// `out_target`: where the delayed audio goes (e.g. EasyEffects' sink, so effects still apply);
+/// `None` = the default output.
+pub fn start(
+    core: &pw::core::CoreRc,
+    delay_secs: f32,
+    analysis_tx: &crossbeam_channel::Sender<AnalysisMsg>,
+    out_target: Option<String>,
+) -> Result<Deep> {
+    let line = Rc::new(RefCell::new(DelayLine { buf: VecDeque::new(), delay: ((delay_secs * RATE as f32) as usize).max(MIN_DELAY) }));
     let group = "visualizer-deep";
 
     // ---- Virtual sink: apps play into this ----
@@ -113,7 +140,7 @@ pub fn start(core: &pw::core::CoreRc, delay_secs: f32, analysis_tx: &crossbeam_c
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CLASS => "Audio/Sink",
         *pw::keys::NODE_NAME => SINK_NAME,
-        *pw::keys::NODE_DESCRIPTION => "Visualizer (Deep mode)",
+        *pw::keys::NODE_DESCRIPTION => "Visualizer",
         *pw::keys::NODE_GROUP => group,
         *pw::keys::AUDIO_CHANNELS => "2",
         "audio.position" => "FL,FR",
@@ -155,18 +182,18 @@ pub fn start(core: &pw::core::CoreRc, delay_secs: f32, analysis_tx: &crossbeam_c
         *pw::keys::MEDIA_CATEGORY => "Playback",
         *pw::keys::MEDIA_ROLE => "Music",
         *pw::keys::NODE_NAME => OUT_NAME,
-        *pw::keys::NODE_DESCRIPTION => "Visualizer (Deep mode output)",
+        *pw::keys::NODE_DESCRIPTION => "Visualizer (output)",
         *pw::keys::APP_NAME => "Visualizer",
         *pw::keys::NODE_GROUP => group,
     };
     let mut out_props = out_props;
-    // For testing: send the delayed audio somewhere other than the default output.
-    if let Ok(t) = std::env::var("VISUALIZER_DEEP_TARGET") {
+    // VISUALIZER_DEEP_TARGET (testing) overrides where the delayed audio goes.
+    if let Some(t) = std::env::var("VISUALIZER_DEEP_TARGET").ok().or(out_target) {
         out_props.insert(*pw::keys::TARGET_OBJECT, t);
     }
     let out = pw::stream::StreamRc::new(core.clone(), OUT_NAME, out_props)?;
     let out_listener = out
-        .add_local_listener_with_user_data(OutData { line })
+        .add_local_listener_with_user_data(OutData { line: line.clone() })
         .process(|stream, d| {
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
             let requested = buffer.requested() as usize;
@@ -200,6 +227,6 @@ pub fn start(core: &pw::core::CoreRc, delay_secs: f32, analysis_tx: &crossbeam_c
         pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
         &mut params,
     )?;
-    log::info!("deep mode on: {delay_secs} s delay");
-    Ok(Deep { _sink_listener: sink_listener, sink, _out_listener: out_listener, out, sink_serial: None, moved: Vec::new(), delay_secs })
+    log::info!("routing through the visualizer: {delay_secs} s delay");
+    Ok(Deep { line, _sink_listener: sink_listener, sink, _out_listener: out_listener, out, sink_serial: None, moved: Vec::new(), conflict: None, delay_secs })
 }
