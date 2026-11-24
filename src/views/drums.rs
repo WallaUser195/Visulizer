@@ -21,12 +21,15 @@ pub struct Drums {
     pub show_envelope: bool,
     /// Per drum (kick, snare, hi-hat): higher = more hits detected.
     pub sensitivity: [f32; 3],
+    /// How quickly a kick's low end must die away (dB within ~85 ms). Higher rejects more
+    /// bass notes but can miss long, boomy kicks.
+    pub kick_strictness: f32,
     pub fx: FxSettings,
 }
 
 impl Default for Drums {
     fn default() -> Self {
-        Drums { history_secs: 4.0, highway: false, show_envelope: true, sensitivity: [1.0; 3], fx: FxSettings::default() }
+        Drums { history_secs: 4.0, highway: false, show_envelope: true, sensitivity: [1.0; 3], kick_strictness: 4.0, fx: FxSettings::default() }
     }
 }
 
@@ -44,6 +47,7 @@ impl Drums {
         let (hits, env, now, hop_rate, hops) = {
             let mut a = cx.analysis.lock();
             a.music.drum_sensitivity = self.sensitivity;
+            a.music.kick_strictness = self.kick_strictness;
             let m = &a.music;
             let n = (self.history_secs * m.hop_rate) as usize;
             let env: [Vec<f32>; 3] = std::array::from_fn(|d| m.drum_env[d].iter().skip(m.drum_env[d].len().saturating_sub(n)).copied().collect());
@@ -155,6 +159,8 @@ impl Drums {
         for (i, d) in DRUMS.iter().enumerate() {
             slider(ui, &format!("  {}", d.name()), &mut self.sensitivity[i], 0.3..=3.0, "×", 0.1);
         }
+        slider(ui, "Kick strictness", &mut self.kick_strictness, 1.0..=12.0, " dB", 0.5)
+            .on_hover_text("A kick must fade by this much within ~85 ms. Raise it if bass notes show up as kicks; lower it if boomy kicks are missed.");
         ui.separator();
         self.fx.ui(ui);
         if ui.button("Reset to defaults").clicked() {

@@ -18,7 +18,8 @@ cargo run --release
 | Placing a new module | Click to drop, **Esc** or right-click to cancel |
 | Any settings slider | Scroll to adjust (Shift: finer steps) |
 | Over a waveform, oscilloscope or vectorscope | Scroll to change its gain (Shift: 0.1 dB steps) |
-| Peak meter | Click to reset the clip lights |
+| Peak meter | Click to reset the clip lights; scroll to move the top of the scale |
+| VU meter | Scroll to move the 0 VU reference |
 | Loudness | Click to reset the integrated measurement (also resets itself in the silence between songs); hover a readout for what it means |
 | Keys **1–9** | Switch to preset 1–9 (alphabetical order, numbers shown in the preset menu) |
 
@@ -34,6 +35,18 @@ Musical views: **Piano** (spectrum on a keyboard, keys lit in note colors) · **
 (circle of fifths / bars / history, detected key) · **Pitch** (piano-roll pitch trace + tuner) ·
 **Beat & tempo** (BPM, beat pulse, bar position) · **Drums** (kick / snare / hi-hat lanes, or a
 falling "highway"). The oscilloscope's **Pitch lock** trigger freezes sustained notes in place.
+
+**Song awareness:** the top bar shows what Spotify is playing (via MPRIS). Each new song resets
+tempo, key, beats and loudness, and what was learned about a song (tempo, key, loudness) is
+remembered in `~/.cache/visualizer/tracks.json`, so replays start right from the first second.
+
+**How the guessing works:** the sound is first split into a tonal part and a percussive part
+(harmonic/percussive separation). Drums and tempo use the percussive part; key, notes and pitch use
+the tonal part. Kicks are confirmed only if their low end dies away quickly (bass notes ring on);
+**Kick strictness** in the Drums settings tunes that. The Piano detects notes by their harmonic
+series (overtones aren't counted as notes) and draws a piano roll; **Note sensitivity** tunes it.
+The Pitch view can follow the **Melody** (center-panned, vocal range), the **Bass**, or a **Solo**
+instrument.
 
 Musical analysis is approximate: tempo needs a few seconds to lock on, the bar's first beat is a
 guess, pitch follows the most periodic sound (often bass or vocal), and drum lanes can mistake

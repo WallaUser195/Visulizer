@@ -70,12 +70,32 @@ pub struct Key {
     pub minor: bool,
     /// 0..1: how clearly this key beats the runner-up.
     pub confidence: f32,
+    /// The relative major/minor when it's nearly tied (same notes, different home).
+    pub alt: Option<(usize, bool)>,
 }
 
 impl Key {
     pub fn name(&self) -> String {
         format!("{} {}", PITCH_CLASSES[self.tonic], if self.minor { "minor" } else { "major" })
     }
+
+    /// Name, plus the nearly-tied relative key if there is one ("A minor / C major").
+    pub fn label(&self) -> String {
+        match self.alt {
+            Some((t, m)) => format!("{} / {} {}", self.name(), PITCH_CLASSES[t], if m { "minor" } else { "major" }),
+            None => self.name(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NoteEvent {
+    pub midi: i32,
+    pub start_hop: u64,
+    /// `None` while the note is still sounding.
+    pub end_hop: Option<u64>,
+    /// 0..1, relative to recent loud notes.
+    pub strength: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -124,9 +144,22 @@ pub struct MusicShared {
     /// Chroma per hop.
     pub chroma_hist: VecDeque<[f32; 12]>,
     pub key: Option<Key>,
+    /// Monophonic pitch (YIN on the whole mix): best for a solo voice or instrument.
     pub pitch: VecDeque<Pitch>,
+    /// Predominant melody (150–1000 Hz, center-weighted harmonic part): usually the vocal.
+    pub melody: VecDeque<Pitch>,
+    /// Bass line (35–250 Hz, harmonic part).
+    pub bass: VecDeque<Pitch>,
+    /// Notes sounding right now (multi-pitch detection), with strength 0..1.
+    pub notes_on: Vec<NoteEvent>,
+    /// Finished notes, oldest first.
+    pub note_history: VecDeque<NoteEvent>,
     /// Per-drum detection sensitivity set by views (1 = default; higher = more hits).
     pub drum_sensitivity: [f32; 3],
+    /// How much a kick's low end must die away within ~85 ms (dB); higher = stricter.
+    pub kick_strictness: f32,
+    /// Note detection sensitivity (1 = default; higher finds quieter notes, and more mistakes).
+    pub note_sensitivity: f32,
 }
 
 impl MusicShared {
@@ -174,9 +207,10 @@ impl Adaptive {
     }
 }
 
-// Krumhansl–Kessler key profiles.
-const MAJOR: [f32; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
-const MINOR: [f32; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+// Albrecht & Shanahan (2013) key profiles, derived from pop/rock corpora; they fit popular
+// music better than the classic Krumhansl–Kessler ones.
+const MAJOR: [f32; 12] = [0.238, 0.006, 0.111, 0.006, 0.137, 0.094, 0.016, 0.214, 0.009, 0.080, 0.008, 0.081];
+const MINOR: [f32; 12] = [0.220, 0.006, 0.104, 0.123, 0.019, 0.103, 0.012, 0.214, 0.062, 0.022, 0.061, 0.052];
 
 fn correlation(a: &[f32; 12], b: &[f32; 12], rot: usize) -> f32 {
     let ma = a.iter().sum::<f32>() / 12.0;
@@ -196,6 +230,8 @@ pub struct MusicAnalyzer {
     rate: f32,
     hop_rate: f32,
     mono: VecDeque<f32>,
+    /// (L − R) / 2, for telling center-panned sound (usually vocals) from the rest.
+    side: VecDeque<f32>,
     since_hop: usize,
     onset_fft: Arc<dyn Fft<f32>>,
     chroma_fft: Arc<dyn Fft<f32>>,
@@ -213,6 +249,251 @@ pub struct MusicAnalyzer {
     yin_buf: VecDeque<f32>,
     yin_lp: [f32; 2],
     sensitivity: [f32; 3],
+    kick_strictness: f32,
+    note_sensitivity: f32,
+    hpss_short: Hpss,
+    hpss_long: Hpss,
+    /// (energy, centroid) of 35–200 Hz for recent hops, newest last.
+    low_hist: VecDeque<(f32, f32)>,
+    pending_kicks: Vec<DrumHit>,
+    notes: NoteTracker,
+    note_floor: f32,
+    melody: LineTracker,
+    bass_line: LineTracker,
+}
+
+fn midi_hz(m: f32) -> f32 {
+    440.0 * 2f32.powf((m - 69.0) / 12.0)
+}
+
+/// Largest spectrum value within ±`cents` of frequency `f` (at least the nearest bin).
+fn peak_near(spec: &[f32], bin_hz: f32, f: f32, cents: f32) -> (f32, usize) {
+    let r = 2f32.powf(cents / 1200.0);
+    // Value at exactly f (linear interpolation), then any whole bins strictly inside the window.
+    // Rounding the window out to whole bins would make it far too wide for low notes.
+    let x = f / bin_hz;
+    let i0 = (x.floor() as usize).min(spec.len().saturating_sub(2));
+    let frac = (x - i0 as f32).clamp(0.0, 1.0);
+    let interp = spec[i0] * (1.0 - frac) + spec[i0 + 1] * frac;
+    let mut best = (interp, x.round() as usize);
+    let lo = ((f / r) / bin_hz).ceil().max(1.0) as usize;
+    let hi = (((f * r) / bin_hz).floor() as usize).min(spec.len().saturating_sub(1));
+    for (i, &v) in spec.iter().enumerate().take(hi + 1).skip(lo) {
+        if v > best.0 {
+            best = (v, i);
+        }
+    }
+    best
+}
+
+const HARMONICS: usize = 10;
+const HARMONIC_DECAY: f32 = 0.8;
+
+/// How strongly a note at `f0` is present: weighted sum of its partials.
+fn salience(spec: &[f32], bin_hz: f32, f0: f32) -> f32 {
+    let mut sum = 0.0;
+    let mut w = 1.0;
+    for h in 1..=HARMONICS {
+        let f = f0 * h as f32;
+        if f > 5000.0 {
+            break;
+        }
+        sum += w * peak_near(spec, bin_hz, f, 35.0).0;
+        w *= HARMONIC_DECAY;
+    }
+    sum
+}
+
+/// Multi-pitch estimation by iterative "find the strongest note, remove its partials"
+/// (after Klapuri 2006). Returns (midi, salience) for up to `max_notes` notes.
+fn detect_notes(spec: &mut [f32], bin_hz: f32, lo: i32, hi: i32, max_notes: usize, floor: f32, relative: f32) -> Vec<(i32, f32)> {
+    let mut out = Vec::new();
+    let mut first = 0.0;
+    // Candidates rejected for having no fundamental (e.g. the "virtual" root under a chord).
+    let mut excluded: Vec<i32> = Vec::new();
+    for _ in 0..max_notes * 2 {
+        if out.len() >= max_notes {
+            break;
+        }
+        let (mut best_m, mut best_s) = (0, 0.0f32);
+        for m in lo..=hi {
+            if excluded.contains(&m) {
+                continue;
+            }
+            let s = salience(spec, bin_hz, midi_hz(m as f32));
+            if s > best_s {
+                (best_m, best_s) = (m, s);
+            }
+        }
+        if best_s < floor || (!out.is_empty() && best_s < first * relative) {
+            break;
+        }
+        // Partial amplitudes, then remove a smoothed version of them (keeps shared partials
+        // available for other notes).
+        let f0 = midi_hz(best_m as f32);
+        let parts: Vec<(f32, usize)> = (1..=HARMONICS)
+            .map(|h| f0 * h as f32)
+            .take_while(|f| *f < 5000.0)
+            .map(|f| peak_near(spec, bin_hz, f, 35.0))
+            .collect();
+        let a_max = parts.iter().map(|p| p.0).fold(0.0, f32::max);
+        // A real note has energy at its fundamental. If not, skip this candidate *without*
+        // removing anything: its "partials" belong to other notes.
+        if parts.first().is_none_or(|p| p.0 < 0.08 * a_max) {
+            excluded.push(best_m);
+            continue;
+        }
+        for (k, &(a, bin)) in parts.iter().enumerate() {
+            let prev = if k > 0 { parts[k - 1].0 } else { a };
+            let next = parts.get(k + 1).map_or(a, |p| p.0);
+            let smooth = (prev + a + next) / 3.0;
+            let remove = if a > 0.0 { (smooth.min(a) / a).clamp(0.0, 1.0) } else { 0.0 };
+            for j in bin.saturating_sub(2)..=(bin + 2).min(spec.len() - 1) {
+                spec[j] *= 1.0 - remove;
+            }
+        }
+        if out.is_empty() {
+            first = best_s;
+        }
+        out.push((best_m, best_s));
+    }
+    out
+}
+
+/// Follows one predominant pitch in a range, preferring continuity between hops.
+struct LineTracker {
+    lo: f32,
+    hi: f32,
+    prev: Option<f32>,
+    running_max: f32,
+}
+
+impl LineTracker {
+    fn new(lo_hz: f32, hi_hz: f32) -> Self {
+        let m = |f: f32| 69.0 + 12.0 * (f / 440.0).log2();
+        LineTracker { lo: m(lo_hz), hi: m(hi_hz), prev: None, running_max: 0.0 }
+    }
+
+    fn track(&mut self, spec: &[f32], bin_hz: f32, hop_rate: f32) -> Pitch {
+        // Salience on a 1/5-semitone grid.
+        let step = 0.2;
+        let n = ((self.hi - self.lo) / step) as usize;
+        let sal: Vec<f32> = (0..=n).map(|i| salience(spec, bin_hz, midi_hz(self.lo + i as f32 * step))).collect();
+        let max = sal.iter().copied().fold(0.0, f32::max);
+        self.running_max = self.running_max.max(max) * (1.0 - 1.0 / (8.0 * hop_rate)) + max * (1.0 / (8.0 * hop_rate));
+        // Candidates: local maxima, scored with a continuity bonus.
+        let mut best: Option<(f32, usize)> = None;
+        for i in 1..n {
+            if sal[i] >= sal[i - 1] && sal[i] >= sal[i + 1] && sal[i] > 0.25 * max {
+                let midi = self.lo + i as f32 * step;
+                let cont = self.prev.map_or(1.0, |p| (-(midi - p).abs() / 5.0).exp() * 0.6 + 0.4);
+                let score = sal[i] * cont;
+                if best.is_none_or(|b| score > b.0) {
+                    best = Some((score, i));
+                }
+            }
+        }
+        let Some((_, i)) = best else {
+            self.prev = None;
+            return Pitch::default();
+        };
+        let confidence = (sal[i] / self.running_max.max(1e-9)).clamp(0.0, 1.0);
+        if confidence < 0.2 || max < 1e-3 {
+            self.prev = None;
+            return Pitch::default();
+        }
+        // Parabolic refinement for cents.
+        let (a, b, c) = (sal[i - 1], sal[i], sal[i + 1]);
+        let den = a - 2.0 * b + c;
+        let off = if den.abs() > 1e-12 { (0.5 * (a - c) / den).clamp(-0.5, 0.5) } else { 0.0 };
+        let midi = self.lo + (i as f32 + off) * step;
+        self.prev = Some(midi);
+        Pitch { f0: midi_hz(midi), confidence }
+    }
+}
+
+/// Turns per-hop note detections into note events with on/off debouncing.
+#[derive(Default)]
+struct NoteTracker {
+    active: Vec<(NoteEvent, u32, u32)>, // (event, hops seen, hops missing)
+    running_max: f32,
+}
+
+impl NoteTracker {
+    /// Returns (notes on now, notes that just finished).
+    fn update(&mut self, detected: &[(i32, f32)], hop: u64, hop_rate: f32) -> (Vec<NoteEvent>, Vec<NoteEvent>) {
+        let max = detected.iter().map(|d| d.1).fold(0.0, f32::max);
+        let k = 1.0 / (6.0 * hop_rate);
+        self.running_max = (self.running_max * (1.0 - k)).max(max);
+        let norm = self.running_max.max(1e-9);
+        for &(m, s) in detected {
+            match self.active.iter_mut().find(|a| a.0.midi == m) {
+                Some(a) => {
+                    a.0.strength = a.0.strength.max(s / norm) * 0.9 + (s / norm) * 0.1;
+                    a.1 += 1;
+                    a.2 = 0;
+                }
+                None => self.active.push((NoteEvent { midi: m, start_hop: hop, end_hop: None, strength: s / norm }, 1, 0)),
+            }
+        }
+        let mut finished = Vec::new();
+        self.active.retain_mut(|a| {
+            if !detected.iter().any(|d| d.0 == a.0.midi) {
+                a.2 += 1;
+            }
+            // Gone for 3 hops (~30 ms): the note ended. Blips seen only once are dropped.
+            if a.2 > 3 {
+                if a.1 >= 3 {
+                    finished.push(NoteEvent { end_hop: Some(hop - a.2 as u64), ..a.0 });
+                }
+                return false;
+            }
+            true
+        });
+        let on = self.active.iter().filter(|a| a.1 >= 3).map(|a| a.0).collect();
+        (on, finished)
+    }
+}
+
+fn median(v: &mut [f32]) -> f32 {
+    let k = v.len() / 2;
+    *v.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1
+}
+
+/// Causal harmonic/percussive separation by median filtering (Fitzgerald 2010). Tones are
+/// steady over time (time median), hits are spread over frequency (frequency median).
+struct Hpss {
+    hist: VecDeque<Vec<f32>>,
+    time_len: usize,
+    freq_half: usize,
+    col: Vec<f32>,
+    win: Vec<f32>,
+}
+
+impl Hpss {
+    fn new(time_len: usize, freq_len: usize) -> Self {
+        Hpss { hist: VecDeque::new(), time_len, freq_half: freq_len / 2, col: Vec::new(), win: Vec::new() }
+    }
+
+    /// Percussive soft mask (0 = tonal, 1 = percussive) for magnitude frame `m`.
+    fn split(&mut self, m: &[f32]) -> Vec<f32> {
+        if self.hist.len() == self.time_len {
+            self.hist.pop_front();
+        }
+        self.hist.push_back(m.to_vec());
+        let n = m.len();
+        let mut mask = vec![0.0; n];
+        for (i, out) in mask.iter_mut().enumerate() {
+            self.col.clear();
+            self.col.extend(self.hist.iter().map(|f| f[i]));
+            let h = median(&mut self.col);
+            self.win.clear();
+            self.win.extend_from_slice(&m[i.saturating_sub(self.freq_half)..(i + self.freq_half + 1).min(n)]);
+            let p = median(&mut self.win);
+            *out = p * p / (h * h + p * p + 1e-18);
+        }
+        mask
+    }
 }
 
 fn hann(n: usize) -> Vec<f32> {
@@ -234,11 +515,12 @@ impl MusicAnalyzer {
         let onset_fft = planner.plan_fft_forward(ONSET_FFT);
         let chroma_fft = planner.plan_fft_forward(CHROMA_FFT);
         let scratch_len = onset_fft.get_inplace_scratch_len().max(chroma_fft.get_inplace_scratch_len());
-        *shared = MusicShared { hop_rate, base_frame, drum_sensitivity: [1.0; 3], ..Default::default() };
+        *shared = MusicShared { hop_rate, base_frame, drum_sensitivity: [1.0; 3], kick_strictness: 4.0, note_sensitivity: 1.0, ..Default::default() };
         MusicAnalyzer {
             rate,
             hop_rate,
             mono: VecDeque::with_capacity(CHROMA_FFT),
+            side: VecDeque::with_capacity(CHROMA_FFT),
             since_hop: 0,
             onset_fft,
             chroma_fft,
@@ -255,6 +537,17 @@ impl MusicAnalyzer {
             yin_buf: VecDeque::with_capacity(YIN_WINDOW * 2),
             yin_lp: [0.0; 2],
             sensitivity: [1.0; 3],
+            kick_strictness: 4.0,
+            note_sensitivity: 1.0,
+            // ~180 ms of history × ~400 Hz across for the 2048 FFT; ~190 ms × ~100 Hz for 8192.
+            hpss_short: Hpss::new(17, 17),
+            hpss_long: Hpss::new(9, 17),
+            low_hist: VecDeque::new(),
+            pending_kicks: Vec::new(),
+            notes: NoteTracker::default(),
+            note_floor: 0.0,
+            melody: LineTracker::new(150.0, 1000.0),
+            bass_line: LineTracker::new(35.0, 250.0),
         }
     }
 
@@ -264,8 +557,10 @@ impl MusicAnalyzer {
             let m = 0.5 * (f[0] + f[1]);
             if self.mono.len() == CHROMA_FFT {
                 self.mono.pop_front();
+                self.side.pop_front();
             }
             self.mono.push_back(m);
+            self.side.push_back(0.5 * (f[0] - f[1]));
             // Two one-pole low-passes (~2.5 kHz) before taking every 4th sample for YIN.
             let a = 1.0 - (-2.0 * std::f32::consts::PI * 2500.0 / self.rate).exp();
             self.yin_lp[0] += a * (m - self.yin_lp[0]);
@@ -285,11 +580,16 @@ impl MusicAnalyzer {
     }
 
     fn spectrum(&mut self, size: usize) -> Vec<f32> {
+        self.spectrum_of(size, false)
+    }
+
+    fn spectrum_of(&mut self, size: usize, side: bool) -> Vec<f32> {
         let (fft, win) = if size == ONSET_FFT { (&self.onset_fft, &self.onset_win) } else { (&self.chroma_fft, &self.chroma_win) };
-        let n = self.mono.len();
+        let input = if side { &self.side } else { &self.mono };
+        let n = input.len();
         let buf = &mut self.buf[..size];
         for (i, b) in buf.iter_mut().enumerate() {
-            let src = (n + i).checked_sub(size).and_then(|j| self.mono.get(j)).copied().unwrap_or(0.0);
+            let src = (n + i).checked_sub(size).and_then(|j| input.get(j)).copied().unwrap_or(0.0);
             *b = Complex::new(src * win[i], 0.0);
         }
         fft.process_with_scratch(buf, &mut self.scratch);
@@ -302,14 +602,18 @@ impl MusicAnalyzer {
         self.hop_count += 1;
         let bin_hz = self.rate / ONSET_FFT as f32;
 
-        // ---- Onsets: positive change in log-compressed magnitude ----
+        // ---- Pre-processing: split into percussive (hits) and harmonic (tones) ----
         let mags = self.spectrum(ONSET_FFT);
+        let pmask = self.hpss_short.split(&mags);
+
+        // ---- Onsets: positive change in the log-compressed *percussive* spectrum ----
         let mut flux = 0.0;
         let mut band_flux = [0.0f32; 3];
         let mut band_bins = [0usize; 3];
         let mut band_energy = [0.0f32; 3];
         for (i, &m) in mags.iter().enumerate() {
-            let lm = (1.0 + 1000.0 * m).ln();
+            let mp = m * pmask[i];
+            let lm = (1.0 + 1000.0 * mp).ln();
             let d = (lm - self.prev_log[i]).max(0.0);
             self.prev_log[i] = lm;
             flux += d;
@@ -325,13 +629,28 @@ impl MusicAnalyzer {
         }
         let flux = flux / mags.len() as f32;
 
-        // ---- Drum hits: per-band flux peaks above an adaptive threshold ----
+        // ---- Long FFT, also split, for kick shape, chroma, key and notes ----
+        let cm = self.spectrum(CHROMA_FFT);
+        let cpmask = self.hpss_long.split(&cm);
+        let cbin = self.rate / CHROMA_FFT as f32;
+        // Low-end energy and centroid (35–200 Hz) per hop: kicks decay fast and drop in pitch.
+        // Uses the short FFT: the long one's window spans the previous note and blurs the shape.
+        let (mut e_low, mut c_num) = (0.0f32, 0.0f32);
+        for (i, &m) in mags.iter().enumerate().take((200.0 / bin_hz).ceil() as usize + 1).skip((35.0 / bin_hz) as usize) {
+            e_low += m * m;
+            c_num += m * m * i as f32 * bin_hz;
+        }
+        let centroid = if e_low > 0.0 { c_num / e_low } else { 0.0 };
+        push(&mut self.low_hist, (e_low, centroid), 32);
+
+        // ---- Drum candidates: per-band flux peaks above an adaptive threshold ----
         let mut env = [0.0f32; 3];
         let mut hits = Vec::new();
         for drum in DRUMS {
             let d = drum as usize;
             let x = band_flux[d] / band_bins[d].max(1) as f32;
-            let th = self.band_thresh[d].threshold(2.0 / self.sensitivity[d].clamp(0.2, 5.0), 0.05 / self.sensitivity[d].clamp(0.2, 5.0));
+            let sens = self.sensitivity[d].clamp(0.2, 5.0);
+            let th = self.band_thresh[d].threshold(2.0 / sens, 0.05 / sens);
             self.band_thresh[d].update(x);
             env[d] = x / th;
             // Peak at the previous hop: rose into it and fell after it.
@@ -340,37 +659,103 @@ impl MusicAnalyzer {
             let ref_hops = (drum.refractory() * self.hop_rate) as u64;
             if p1 > 1.0 && p1 >= p2 && p1 >= env[d] && audible && hop_index.saturating_sub(self.last_hit[d]) > ref_hops {
                 self.last_hit[d] = hop_index;
-                hits.push(DrumHit { hop: hop_index.saturating_sub(1), drum, strength: p1 });
+                let hit = DrumHit { hop: hop_index.saturating_sub(1), drum, strength: p1 };
+                if drum == Drum::Kick {
+                    self.pending_kicks.push(hit); // confirmed once its shape is known
+                } else {
+                    hits.push(hit);
+                }
             }
             self.band_prev[d] = [p1, env[d]];
         }
+        // Kick shape check: after ~85 ms a kick's low end has died away and/or dropped in pitch;
+        // a bass note is still ringing at the same pitch.
+        let wait = (0.085 * self.hop_rate).round() as u64;
+        let strict = self.kick_strictness;
+        let low_hist = &self.low_hist;
+        let at = |h: u64| -> Option<(f32, f32)> {
+            let back = hop_index.checked_sub(h)? as usize;
+            low_hist.len().checked_sub(1 + back).and_then(|i| low_hist.get(i)).copied()
+        };
+        self.pending_kicks.retain(|k| {
+            if hop_index < k.hop + wait {
+                return true;
+            }
+            let peak = (0..3).filter_map(|o| at(k.hop + o)).map(|x| x.0).fold(0.0, f32::max);
+            let (Some((e_end, c_end)), Some((_, c_start))) = (at(k.hop + wait), at(k.hop + 1)) else { return false };
+            let decay_db = 10.0 * (peak.max(1e-12) / e_end.max(1e-12)).log10();
+            let drop = if c_start > 0.0 { (c_start - c_end) / c_start } else { 0.0 };
+            // Clear decay, or a pitch drop together with some decay (808-style kicks ring longer).
+            if decay_db >= strict || (drop >= 0.15 && decay_db >= strict * 0.5) {
+                hits.push(*k);
+            }
+            false
+        });
 
-        // ---- Chroma (every hop, from a long FFT for bass resolution) ----
-        let cm = self.spectrum(CHROMA_FFT);
-        let cbin = self.rate / CHROMA_FFT as f32;
-        let mut chroma = [0.0f32; 12];
+        // ---- Chroma from the harmonic part; bass notes counted separately ----
+        let mut treble = [0.0f32; 12];
+        let mut bass = [0.0f32; 12];
+        let mut tonal = 0.0f32;
         for i in 2..cm.len() - 1 {
             let f = i as f32 * cbin;
-            if !(55.0..=4200.0).contains(&f) {
+            if !(50.0..=4200.0).contains(&f) {
                 continue;
             }
-            // Spectral peaks only: reduces smearing from noise and drums.
-            if cm[i] > cm[i - 1] && cm[i] >= cm[i + 1] {
+            let h = |j: usize| cm[j] * (1.0 - cpmask[j]);
+            let v = h(i);
+            tonal += v * v;
+            // Spectral peaks only: one entry per partial.
+            if v > h(i - 1) && v >= h(i + 1) {
                 let midi = 69.0 + 12.0 * (f / 440.0).log2();
                 let pc = (midi.round() as i64).rem_euclid(12) as usize;
-                chroma[pc] += cm[i].sqrt();
+                if f < 260.0 {
+                    bass[pc] += v.sqrt();
+                } else {
+                    treble[pc] += v.sqrt();
+                }
             }
         }
-        let total: f32 = chroma.iter().sum();
-        let max = chroma.iter().copied().fold(0.0, f32::max);
-        if max > 0.0 {
-            chroma.iter_mut().for_each(|c| *c /= max);
-        }
-        // Long-term chroma for key detection (≈20 s memory), weighted by loudness.
-        let k = 1.0 / (20.0 * self.hop_rate);
+        let norm = |c: &mut [f32; 12]| {
+            let m = c.iter().copied().fold(0.0, f32::max);
+            if m > 0.0 {
+                c.iter_mut().for_each(|x| *x /= m);
+            }
+        };
+        norm(&mut treble);
+        norm(&mut bass);
+        let mut chroma: [f32; 12] = std::array::from_fn(|i| treble[i] + 0.5 * bass[i]);
+        norm(&mut chroma);
+        // Key memory: the whole song (slowly forgetting, ~90 s, for key changes), weighted by how
+        // tonal this moment is, with bass notes counted extra (they usually spell the harmony).
+        let weight = (1.0 + 1e4 * tonal).ln().min(8.0);
+        let k = 1.0 / (90.0 * self.hop_rate);
         for i in 0..12 {
-            self.key_chroma[i] += (chroma[i] * total.min(10.0) - self.key_chroma[i]) * k;
+            self.key_chroma[i] += (weight * (treble[i] + 1.0 * bass[i]) - self.key_chroma[i]) * k;
         }
+
+        // ---- Notes, melody and bass from the harmonic spectrum ----
+        let harmonic: Vec<f32> = cm.iter().zip(&cpmask).map(|(m, p)| m * (1.0 - p)).collect();
+        // Adaptive floor: ignore anything far below the recent loudest notes.
+        let mut work = harmonic.clone();
+        let sens = self.note_sensitivity.clamp(0.25, 4.0);
+        let detected = detect_notes(&mut work, cbin, 28, 96, 6, self.note_floor.max(2e-3) / sens, 0.3 / sens);
+        let top = detected.first().map_or(0.0, |d| d.1);
+        let kf = 1.0 / (5.0 * self.hop_rate);
+        self.note_floor = (self.note_floor * (1.0 - kf)).max(top * 0.12);
+        let (notes_on, notes_done) = self.notes.update(&detected, hop_index, self.hop_rate);
+        let bass_pitch = self.bass_line.track(&harmonic, cbin, self.hop_rate);
+        // Melody: weight toward center-panned sound (where vocals almost always sit).
+        let side = self.spectrum_of(CHROMA_FFT, true);
+        let centered: Vec<f32> = harmonic
+            .iter()
+            .zip(&side)
+            .zip(&cm)
+            .map(|((h, s), m)| {
+                let c = (1.0 - s / (m + 1e-9)).clamp(0.0, 1.0);
+                h * c * c
+            })
+            .collect();
+        let melody = self.melody.track(&centered, cbin, self.hop_rate);
 
         // ---- Pitch (YIN on the downsampled signal) ----
         let pitch = self.yin();
@@ -378,8 +763,12 @@ impl MusicAnalyzer {
         let hop_rate = self.hop_rate;
         let key_chroma = self.key_chroma;
         let mut sensitivity = self.sensitivity;
+        let mut strictness = self.kick_strictness;
+        let mut note_sens = self.note_sensitivity;
         publish(&mut |s: &mut MusicShared| {
             sensitivity = s.drum_sensitivity;
+            strictness = s.kick_strictness;
+            note_sens = s.note_sensitivity;
             let cap = s.history_len();
             s.hops = hop_index + 1;
             push(&mut s.onset, flux, cap);
@@ -395,6 +784,12 @@ impl MusicAnalyzer {
             }
             push(&mut s.chroma_hist, chroma, cap);
             push(&mut s.pitch, pitch, cap);
+            push(&mut s.melody, melody, cap);
+            push(&mut s.bass, bass_pitch, cap);
+            s.notes_on = notes_on.clone();
+            for n in &notes_done {
+                push(&mut s.note_history, *n, 2000);
+            }
             if hop_index % (hop_rate as u64 / 2).max(1) == 0 {
                 update_key(s, &key_chroma);
                 update_tempo(s);
@@ -402,6 +797,8 @@ impl MusicAnalyzer {
             advance_beats(s, hop_index as f64, cap);
         });
         self.sensitivity = sensitivity;
+        self.kick_strictness = strictness;
+        self.note_sensitivity = note_sens;
     }
 
     /// A new song started: forget song-level state (tempo, key, beats). `seed` is what we
@@ -419,11 +816,11 @@ impl MusicAnalyzer {
             s.tempo.locked = true;
         }
         if let Some(tonic) = seed.key_tonic {
-            s.key = Some(Key { tonic, minor: seed.key_minor, confidence: seed.key_confidence });
+            s.key = Some(Key { tonic, minor: seed.key_minor, confidence: seed.key_confidence, alt: None });
             // Start the key memory from that key's profile so it holds unless the music disagrees.
             let profile = if seed.key_minor { &MINOR } else { &MAJOR };
             for i in 0..12 {
-                self.key_chroma[(i + tonic) % 12] = profile[i] * 0.5;
+                self.key_chroma[(i + tonic) % 12] = profile[i] * 8.0;
             }
         }
     }
@@ -492,7 +889,11 @@ fn update_key(s: &mut MusicShared, key_chroma: &[f32; 12]) {
     let (best, tonic, minor) = scores[0];
     let second = scores[1].0;
     let confidence = ((best - second) * 5.0).clamp(0.0, 1.0) * best.max(0.0);
-    s.key = Some(Key { tonic, minor, confidence });
+    // Relative key: minor tonic is 3 semitones below the major one.
+    let relative = if minor { ((tonic + 3) % 12, false) } else { ((tonic + 9) % 12, true) };
+    let rel_score = scores.iter().find(|x| (x.1, x.2) == relative).map_or(f32::MIN, |x| x.0);
+    let alt = (best - rel_score < 0.04).then_some(relative);
+    s.key = Some(Key { tonic, minor, confidence, alt });
 }
 
 /// Tempo from the autocorrelation of the onset curve over the last ~8 s, with a preference
@@ -655,6 +1056,101 @@ mod tests {
         let p = s.pitch.back().unwrap();
         assert!((p.f0 - 220.0).abs() < 3.0, "f0 = {}", p.f0);
         assert!(s.chroma[9] > 0.9, "A should dominate chroma: {:?}", s.chroma);
+    }
+
+    fn saw(f: f32, t: f32) -> f32 {
+        // A few harmonics, like a bass/synth tone.
+        (1..6).map(|h| (2.0 * std::f32::consts::PI * f * h as f32 * t).sin() / h as f32).sum::<f32>() * 0.5
+    }
+
+    #[test]
+    fn bass_notes_are_not_kicks() {
+        let rate = 48_000;
+        let notes = [41.2f32, 55.0, 49.0, 61.7]; // E1 A1 G1 B1
+        let note_len = 0.25;
+        let sig: Vec<f32> = (0..rate * 10)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                let k = (t / note_len) as usize;
+                let tt = t - k as f32 * note_len;
+                // Plucked attack, then sustain (a bass note rings; a kick dies away).
+                let env = (tt / 0.004).min(1.0) * (-tt * 1.5).exp();
+                0.7 * env * saw(notes[k % 4], tt)
+            })
+            .collect();
+        let s = run(&sig, rate);
+        let kicks = s.hits.iter().filter(|h| h.drum == Drum::Kick).count();
+        assert!(kicks <= 2, "bass line produced {kicks} kicks (of 40 notes)");
+    }
+
+    #[test]
+    fn finds_key_of_a_progression() {
+        let rate = 48_000;
+        // C – F – G – C triads (C major), with the root in the bass.
+        let chords: [[f32; 4]; 4] = [[48.0, 60.0, 64.0, 67.0], [41.0, 65.0, 69.0, 72.0], [43.0, 67.0, 71.0, 74.0], [48.0, 60.0, 64.0, 67.0]];
+        let midi = |m: f32| 440.0 * 2f32.powf((m - 69.0) / 12.0);
+        let sig: Vec<f32> = (0..rate * 16)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                let c = &chords[(t / 1.0) as usize % 4];
+                c.iter().map(|&m| saw(midi(m), t)).sum::<f32>() * 0.15
+            })
+            .collect();
+        let s = run(&sig, rate);
+        let key = s.key.expect("a key");
+        assert_eq!((key.tonic, key.minor), (0, false), "got {}", key.label());
+    }
+
+    fn run_stereo(frames: &[[f32; 2]], rate: u32) -> MusicShared {
+        let mut shared = MusicShared::default();
+        let mut a = MusicAnalyzer::new(rate, 0, &mut shared);
+        for chunk in frames.chunks(1024) {
+            a.feed(chunk, &mut |f: &mut dyn FnMut(&mut MusicShared)| f(&mut shared));
+        }
+        shared
+    }
+
+    #[test]
+    fn detects_chord_notes_not_overtones() {
+        let rate = 48_000;
+        let midi = |m: f32| 440.0 * 2f32.powf((m - 69.0) / 12.0);
+        let sig: Vec<f32> = (0..rate * 3)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                [60.0, 64.0, 67.0].iter().map(|&m| saw(midi(m), t)).sum::<f32>() * 0.2
+            })
+            .collect();
+        let s = run(&sig, rate);
+        let mut on: Vec<i32> = s.notes_on.iter().map(|n| n.midi).collect();
+        on.sort();
+        assert_eq!(on, vec![60, 64, 67], "notes on: {on:?}");
+    }
+
+    #[test]
+    fn tracks_centered_melody_over_wide_pad() {
+        let rate = 48_000;
+        let frames: Vec<[f32; 2]> = (0..rate * 3)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                let voice = saw(392.0, t) * 0.3; // G4, center
+                // Pad panned hard left/right on other pitches.
+                let l = saw(261.6, t) * 0.25;
+                let r = saw(523.3, t) * 0.25;
+                [voice + l, voice + r]
+            })
+            .collect();
+        let s = run_stereo(&frames, rate);
+        let p = s.melody.back().copied().unwrap_or_default();
+        assert!((p.f0 - 392.0).abs() < 8.0, "melody f0 = {} (conf {})", p.f0, p.confidence);
+    }
+
+    #[test]
+    fn tracks_bass() {
+        let rate = 48_000;
+        let sig: Vec<f32> = (0..rate * 2).map(|i| saw(55.0, i as f32 / rate as f32) * 0.5).collect();
+        let s = run(&sig, rate);
+        let p = s.bass.back().copied().unwrap_or_default();
+        assert!((p.f0 - 55.0).abs() < 2.0, "bass f0 = {}", p.f0);
     }
 
     #[test]

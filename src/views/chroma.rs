@@ -145,7 +145,7 @@ impl Chroma {
 
         if self.show_key {
             let (text, col) = match key {
-                Some(k) if k.confidence > 0.02 => (format!("{}  ·  {:.0}%", k.name(), k.confidence * 100.0), theme.notes[k.tonic].c32()),
+                Some(k) if k.confidence > 0.02 => (format!("{}  ·  {:.0}%", k.label(), k.confidence * 100.0), theme.notes[k.tonic].c32()),
                 _ => ("Key: listening…".to_string(), dim),
             };
             painter.text(pos2(rect.center().x, rect.top() + 2.0), Align2::CENTER_TOP, text, FontId::proportional(theme.style.font_size * 1.2), col);

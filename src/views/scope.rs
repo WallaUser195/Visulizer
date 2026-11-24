@@ -123,7 +123,8 @@ impl Scope {
             let a = cx.analysis.lock();
             if self.trigger == Trigger::Pitch {
                 let recent = (0.2 * a.music.hop_rate) as usize;
-                pitch_hz = a.music.pitch.iter().rev().take(recent).find(|p| p.f0 > 0.0 && p.confidence > 0.6).map(|p| p.f0);
+                // The scope shows the whole mix, which the bass dominates: lock to the bass line.
+                pitch_hz = a.music.bass.iter().rev().take(recent).find(|p| p.f0 > 0.0 && p.confidence > 0.4).map(|p| p.f0);
             }
             if a.rate > 0 {
                 let n = self.window_frames(a.rate, pitch_hz);

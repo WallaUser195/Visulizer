@@ -10,9 +10,20 @@ use super::{FxSettings, ViewCtx, hz_to_midi, is_black_key, note_name, slider};
 use crate::gpu::lines::LineBatch;
 use crate::gpu::{Layer, SceneCallback, size_px};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Source {
+    /// Predominant melody, center-weighted (usually the vocal).
+    Melody,
+    /// Bass line.
+    Bass,
+    /// Whole-mix single-pitch detector: for a solo voice or instrument.
+    Solo,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PitchView {
+    pub source: Source,
     pub low_note: f32,
     pub high_note: f32,
     pub history_secs: f32,
@@ -24,7 +35,15 @@ pub struct PitchView {
 
 impl Default for PitchView {
     fn default() -> Self {
-        PitchView { low_note: 36.0, high_note: 84.0, history_secs: 8.0, min_confidence: 0.6, show_tuner: true, fx: FxSettings::default() }
+        PitchView {
+            source: Source::Melody,
+            low_note: 36.0,
+            high_note: 84.0,
+            history_secs: 8.0,
+            min_confidence: 0.35,
+            show_tuner: true,
+            fx: FxSettings::default(),
+        }
     }
 }
 
@@ -41,7 +60,12 @@ impl PitchView {
             let a = cx.analysis.lock();
             let m = &a.music;
             let n = (self.history_secs * m.hop_rate) as usize;
-            let p: Vec<_> = m.pitch.iter().skip(m.pitch.len().saturating_sub(n)).copied().collect();
+            let src = match self.source {
+                Source::Melody => &m.melody,
+                Source::Bass => &m.bass,
+                Source::Solo => &m.pitch,
+            };
+            let p: Vec<_> = src.iter().skip(src.len().saturating_sub(n)).copied().collect();
             (p, m.hop_rate.max(1.0))
         };
 
@@ -134,6 +158,12 @@ impl PitchView {
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("Pitch");
+        super::choice(
+            ui,
+            "Follow",
+            &mut self.source,
+            &[(Source::Melody, "Melody (vocals, center)"), (Source::Bass, "Bass line"), (Source::Solo, "Solo instrument / voice")],
+        );
         slider(ui, "Lowest note", &mut self.low_note, 24.0..=72.0, "", 1.0).on_hover_text(note_name(self.low_note.round() as i32));
         slider(ui, "Highest note", &mut self.high_note, 48.0..=96.0, "", 1.0).on_hover_text(note_name(self.high_note.round() as i32));
         slider(ui, "History", &mut self.history_secs, 2.0..=30.0, " s", 1.0);

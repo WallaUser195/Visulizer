@@ -9,9 +9,22 @@ use super::{FxSettings, ViewCtx, is_black_key, midi_to_hz, note_name, slider};
 use crate::gpu::bars::{Bar, BarBatch};
 use crate::gpu::{Layer, SceneCallback, size_px};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    /// Detected notes (overtones removed), with a scrolling piano roll.
+    Notes,
+    /// Raw spectrum folded onto the keys.
+    Spectrum,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Piano {
+    pub mode: Mode,
+    /// Piano-roll history shown above the keys (Notes mode).
+    pub roll_secs: f32,
+    /// Note detection sensitivity (Notes mode).
+    pub note_sensitivity: f32,
     pub low_key: f32,
     pub high_key: f32,
     pub fft_log2: u32,
@@ -31,6 +44,9 @@ pub struct Piano {
 impl Default for Piano {
     fn default() -> Self {
         Piano {
+            mode: Mode::Notes,
+            roll_secs: 5.0,
+            note_sensitivity: 1.0,
             low_key: 28.0, // E1
             high_key: 96.0, // C7
             fft_log2: 14,
@@ -104,7 +120,26 @@ impl Piano {
         };
         let auto = if self.auto_gain { cx.auto_gain_db } else { 0.0 };
         let mut now = vec![self.db_min - 1.0; n_keys];
-        if rate > 0 && !rt.frames.is_empty() {
+        // Notes mode: detected notes (and their recent history for the roll).
+        let (notes_on, history, now_hop, hop_rate) = {
+            let mut a = cx.analysis.lock();
+            if self.mode == Mode::Notes {
+                a.music.note_sensitivity = self.note_sensitivity;
+            }
+            let m = &a.music;
+            let span = (self.roll_secs * m.hop_rate) as u64;
+            let first = m.hops.saturating_sub(span);
+            let hist: Vec<_> = m.note_history.iter().filter(|n| n.end_hop.unwrap_or(u64::MAX) >= first).copied().collect();
+            (m.notes_on.clone(), hist, m.now_hops(a.frames), m.hop_rate.max(1.0))
+        };
+        if self.mode == Mode::Notes {
+            // Note strength (0..1) mapped onto the dB scale so the same lighting code applies.
+            for n in &notes_on {
+                if let Some(v) = now.get_mut((n.midi - low) as usize) {
+                    *v = self.db_min + (self.db_max - self.db_min) * n.strength.clamp(0.0, 1.0);
+                }
+            }
+        } else if rate > 0 && !rt.frames.is_empty() {
             let pad = n_fft.saturating_sub(rt.frames.len());
             let input = std::iter::repeat_n(0.0, pad).chain(rt.frames.iter().map(|f| 0.5 * (f[0] + f[1])));
             rt.analyzer.as_mut().expect("created").magnitudes_db(input, &mut rt.mags);
@@ -139,7 +174,29 @@ impl Piano {
         let (keys, whites) = key_layout(low, high);
         let unit = kb.width() / whites;
 
-        if self.show_bars && bars_rect.height() > 8.0 {
+        if self.mode == Mode::Notes && bars_rect.height() > 8.0 {
+            // Piano roll: each note is a bar rising from its key; the newest touch the keys.
+            let size = size_px(bars_rect, ppp);
+            let span = (self.roll_secs * hop_rate) as f64;
+            let key_x = |m: i32| keys.iter().find(|k| k.0 == m).map(|&(_, x0, x1)| (x0 / whites, x1 / whites));
+            let bars = history
+                .iter()
+                .chain(notes_on.iter())
+                .filter_map(|n| {
+                    let (x0, x1) = key_x(n.midi)?;
+                    let end = n.end_hop.map_or(now_hop, |e| e as f64);
+                    let y0 = -1.0 + 2.0 * ((now_hop - end) / span) as f32;
+                    let y1 = -1.0 + 2.0 * ((now_hop - n.start_hop as f64) / span) as f32;
+                    let mut c = theme.notes[n.midi.rem_euclid(12) as usize].f32();
+                    c[3] *= 0.45 + 0.55 * n.strength.clamp(0.0, 1.0);
+                    let pad = 0.08 * (x1 - x0);
+                    Some(Bar { rect: [-1.0 + 2.0 * (x0 + pad), y0, -1.0 + 2.0 * (x1 - pad), y1.max(y0 + 2.0 / size[1] as f32)], color: c })
+                })
+                .collect();
+            let layers = vec![Layer::Bars(BarBatch { bars, gradient: theme.spectrum.gradient.clone(), y_range: [-1.0, 1.0], opacity: 1.0 })];
+            let fx = self.fx.params(ui, theme, theme.piano.glow);
+            ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(bars_rect, SceneCallback { id, size, fx, layers }));
+        } else if self.show_bars && bars_rect.height() > 8.0 {
             let size = size_px(bars_rect, ppp);
             let bars = keys
                 .iter()
@@ -195,11 +252,18 @@ impl Piano {
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("Piano");
+        super::choice(ui, "Show", &mut self.mode, &[(Mode::Notes, "Detected notes + roll"), (Mode::Spectrum, "Spectrum on keys")]);
+        if self.mode == Mode::Notes {
+            slider(ui, "  Roll length", &mut self.roll_secs, 1.0..=20.0, " s", 0.5);
+            slider(ui, "  Note sensitivity", &mut self.note_sensitivity, 0.25..=4.0, "×", 0.05)
+                .on_hover_text("Higher finds quieter notes (and more wrong ones). Lower keeps only the clearest notes.");
+        }
         slider(ui, "Lowest key", &mut self.low_key, 21.0..=84.0, "", 1.0).on_hover_text(note_name(self.low_key.round() as i32));
         slider(ui, "Highest key", &mut self.high_key, 48.0..=108.0, "", 1.0).on_hover_text(note_name(self.high_key.round() as i32));
-        ui.checkbox(&mut self.peaks_only, "Strongest notes only")
+        ui.add_enabled_ui(self.mode == Mode::Spectrum, |ui| ui.checkbox(&mut self.peaks_only, "Strongest notes only"))
+            .inner
             .on_hover_text("Light a key only when it's louder than both neighbors.");
-        ui.checkbox(&mut self.show_bars, "Bars above keys");
+        ui.add_enabled(self.mode == Mode::Spectrum, egui::Checkbox::new(&mut self.show_bars, "Bars above keys"));
         ui.checkbox(&mut self.show_labels, "C labels");
         ui.checkbox(&mut self.auto_gain, "Auto gain").on_hover_text("Follow the song's loudness (Settings in the top bar).");
         slider(ui, "Floor", &mut self.db_min, -120.0..=-30.0, " dB", 3.0);

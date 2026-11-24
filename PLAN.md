@@ -127,6 +127,17 @@ Notes from Phase 2:
   on every beat, snare mostly on 2 and 4 with some false hits.
 - Known limits: downbeat is a guess; pitch is monophonic; snare lane catches vocals/guitars.
 
+### v0.5–v0.6 feedback round ✅
+- [x] Spotify now playing (MPRIS) → per-song resets; per-track cache of tempo/key/loudness
+- [x] Tempo commits (streaks + margins; half/double time needs 5 s of clear evidence)
+- [x] Meter headroom: movable top of scale (+auto), VU auto gain, scroll to adjust
+- [x] Pre-processing: causal HPSS (median filtering) on both FFT sizes
+- [x] Kicks from percussive flux + shape check (decay / pitch drop within ~85 ms); strictness setting
+- [x] Key: harmonic chroma, bass-weighted, whole-song memory, Albrecht–Shanahan pop profiles, relative-key "A minor / C major"
+- [x] Notes: harmonic-salience multi-pitch (iterative removal, virtual-root rejection) + note tracker → piano roll
+- [x] Melody (center-weighted, 150–1000 Hz) and bass (35–250 Hz) pitch lines; YIN kept as "Solo"
+- Tests: bass line → no kicks; C–F–G–C → C major; C–E–G triad → exactly 60/64/67; centered G4 over wide pad; 55 Hz bass
+
 ### Phase 3 — ML + insert mode (consider Fable 5.2 here)
 - [ ] Insert mode with lookahead delay (3–4)
 - [ ] Polyphonic piano roll via Basic Pitch (ONNX) (4)
