@@ -588,22 +588,26 @@ fn draw_module(m: &mut Module, rect: Rect, ui: &mut Ui, cx: &ViewCtx, actions: &
         // the pointer in the source window), so it switches the main window to placing mode.
         actions.push(if floating { Action::DockBackPlace(m.id) } else { Action::StartDrag(m.id) });
     }
-    egui::Popup::menu(&resp).show(|ui| {
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_min_width(160.0);
         ui.menu_button("Settings", |ui| m.view.settings_ui(ui));
         if ui.button("Duplicate").clicked() {
             actions.push(Action::Duplicate(m.id));
+            ui.close();
         }
         if floating {
             if ui.button("Dock back…").on_hover_text("Then click where it should go in the main window").clicked() {
                 actions.push(Action::DockBackPlace(m.id));
+                ui.close();
             }
         } else if ui.button("Pop out").clicked() {
             actions.push(Action::PopOut(m.id));
+            ui.close();
         }
         ui.separator();
         if ui.button("Remove").clicked() {
             actions.push(Action::Remove(m.id));
+            ui.close();
         }
     });
 }

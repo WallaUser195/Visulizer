@@ -370,7 +370,8 @@ impl VizApp {
     }
 
     fn settings_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Settings", |ui| {
+        let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new("Settings").config(config).ui(ui, |ui| {
             ui.set_min_width(300.0);
             ui.strong("Auto gain");
             ui.label(
@@ -388,8 +389,8 @@ impl VizApp {
             let now = self.analysis.shared.lock().auto_gain_db;
             ui.label(format!("Current: {now:+.1} dB"));
         })
-        .response
-        .on_hover_text("Settings");
+        .0
+        .on_hover_text("Global settings");
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {

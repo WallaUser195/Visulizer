@@ -123,7 +123,10 @@ impl View {
             View::Beat(v) => v.ui(ui, cx),
             View::Drums(v) => v.ui(ui, cx, id),
         };
-        resp.context_menu(|ui| self.settings_ui(ui));
+        // Stays open while adjusting; closes on a click outside the menu.
+        egui::Popup::context_menu(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.settings_ui(ui));
     }
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {
