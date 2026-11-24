@@ -4,6 +4,7 @@ mod audio;
 mod config;
 mod gpu;
 mod layout;
+mod ml;
 mod music;
 mod nowplaying;
 mod presets;

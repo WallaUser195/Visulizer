@@ -124,14 +124,14 @@ impl Scope {
             if self.trigger == Trigger::Pitch {
                 let recent = (0.2 * a.music.hop_rate) as usize;
                 // The scope shows the whole mix, which the bass dominates: lock to the bass line.
-                pitch_hz = a.music.bass.iter().rev().take(recent).find(|p| p.f0 > 0.0 && p.confidence > 0.4).map(|p| p.f0);
+                pitch_hz = a.music.recent(&a.music.bass, a.now_hop(), recent).into_iter().rev().find(|p| p.f0 > 0.0 && p.confidence > 0.4).map(|p| p.f0);
             }
             if a.rate > 0 {
                 let n = self.window_frames(a.rate, pitch_hz);
                 // Search back up to one window or 50 ms (one period of 20 Hz) for a trigger.
                 let search = n.max(a.rate as usize / 20);
                 self.rt.frames.clear();
-                a.copy_latest(n + search, &mut self.rt.frames);
+                a.copy_recent(n + search, &mut self.rt.frames);
             }
             a.rate
         };

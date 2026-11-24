@@ -172,6 +172,13 @@ impl MusicShared {
         (frames.saturating_sub(self.base_frame)) as f64 / HOP as f64
     }
 
+    /// The last `n` entries of a per-hop history that are at or before hop `now`.
+    pub fn recent<T: Copy>(&self, d: &VecDeque<T>, now: f64, n: usize) -> Vec<T> {
+        let lag = (self.hops as f64 - 1.0 - now).max(0.0).round() as usize;
+        let end = d.len().saturating_sub(lag);
+        d.range(end.saturating_sub(n)..end).copied().collect()
+    }
+
     /// History entry for absolute hop `k` from a per-hop deque.
     pub fn at<'a, T>(&self, d: &'a VecDeque<T>, k: u64) -> Option<&'a T> {
         let first = self.hops.checked_sub(d.len() as u64)?;
@@ -260,6 +267,8 @@ pub struct MusicAnalyzer {
     note_floor: f32,
     melody: LineTracker,
     bass_line: LineTracker,
+    /// Only onsets and drum hits (for analyzing an isolated drum stem).
+    drums_only: bool,
 }
 
 fn midi_hz(m: f32) -> f32 {
@@ -548,7 +557,13 @@ impl MusicAnalyzer {
             note_floor: 0.0,
             melody: LineTracker::new(150.0, 1000.0),
             bass_line: LineTracker::new(35.0, 250.0),
+            drums_only: false,
         }
+    }
+
+    /// An analyzer that only finds onsets and drum hits (for an isolated drum stem).
+    pub fn new_drums_only(rate: u32, base_frame: u64, shared: &mut MusicShared) -> Self {
+        MusicAnalyzer { drums_only: true, ..Self::new(rate, base_frame, shared) }
     }
 
     /// Feed new stereo frames. Locks `shared` briefly once per hop to publish.
@@ -629,10 +644,6 @@ impl MusicAnalyzer {
         }
         let flux = flux / mags.len() as f32;
 
-        // ---- Long FFT, also split, for kick shape, chroma, key and notes ----
-        let cm = self.spectrum(CHROMA_FFT);
-        let cpmask = self.hpss_long.split(&cm);
-        let cbin = self.rate / CHROMA_FFT as f32;
         // Low-end energy and centroid (35–200 Hz) per hop: kicks decay fast and drop in pitch.
         // Uses the short FFT: the long one's window spans the previous note and blurs the shape.
         let (mut e_low, mut c_num) = (0.0f32, 0.0f32);
@@ -692,6 +703,14 @@ impl MusicAnalyzer {
             false
         });
 
+        // ---- Tonal analysis: chroma, key, notes, melody, bass, pitch (not for a drum stem) ----
+        let (chroma, notes_on, notes_done, bass_pitch, melody, pitch) = if self.drums_only {
+            ([0.0f32; 12], Vec::new(), Vec::new(), Pitch::default(), Pitch::default(), Pitch::default())
+        } else {
+        // Long FFT, split into tonal/percussive like the short one.
+        let cm = self.spectrum(CHROMA_FFT);
+        let cpmask = self.hpss_long.split(&cm);
+        let cbin = self.rate / CHROMA_FFT as f32;
         // ---- Chroma from the harmonic part; bass notes counted separately ----
         let mut treble = [0.0f32; 12];
         let mut bass = [0.0f32; 12];
@@ -759,6 +778,9 @@ impl MusicAnalyzer {
 
         // ---- Pitch (YIN on the downsampled signal) ----
         let pitch = self.yin();
+
+            (chroma, notes_on, notes_done, bass_pitch, melody, pitch)
+        };
 
         let hop_rate = self.hop_rate;
         let key_chroma = self.key_chroma;

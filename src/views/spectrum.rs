@@ -150,7 +150,7 @@ impl Spectrum {
         rt.frames.clear();
         let rate = {
             let a = cx.analysis.lock();
-            a.copy_latest(n_fft, &mut rt.frames);
+            a.copy_recent(n_fft, &mut rt.frames);
             a.rate
         };
         let pts = points(self, size[0] as f32);

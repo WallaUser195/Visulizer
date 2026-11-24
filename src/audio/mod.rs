@@ -4,7 +4,11 @@
 //! through a lock-free ring buffer. A new ring is created for each stream connection and its
 //! consumer is handed over with [`crate::analysis::AnalysisMsg::NewStream`].
 
+mod deep;
 mod pw;
+
+/// Sample rate of Deep mode's routing (and so of everything analyzed while it's on).
+pub const DEEP_RATE: u32 = deep::RATE;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -90,10 +94,14 @@ pub struct AudioShared {
     pub status: StreamStatus,
     pub rate: u32,
     pub channels: u32,
+    /// Deep mode's delay when it's on.
+    pub deep_delay: Option<f32>,
 }
 
 pub enum Command {
     Select(SourceSel),
+    /// Deep mode on (with this delay in seconds) or off.
+    Deep(Option<f32>),
     Quit,
 }
 
@@ -128,6 +136,10 @@ impl AudioHandle {
 
     pub fn select(&self, sel: SourceSel) {
         let _ = self.tx.send(Command::Select(sel));
+    }
+
+    pub fn set_deep(&self, delay_secs: Option<f32>) {
+        let _ = self.tx.send(Command::Deep(delay_secs));
     }
 }
 

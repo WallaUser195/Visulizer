@@ -30,8 +30,32 @@ impl Beat {
             let a = cx.analysis.lock();
             let m = &a.music;
             let n = (self.graph_secs * m.hop_rate) as usize;
-            let onset: Vec<f32> = m.onset.iter().skip(m.onset.len().saturating_sub(n)).copied().collect();
-            (m.tempo.clone(), m.beats.iter().copied().collect::<Vec<_>>(), onset, m.now_hops(a.frames), m.hop_rate.max(1.0), m.hops)
+            let now = a.now_hop();
+            let onset: Vec<f32> = m.recent(&m.onset, now, n);
+            let mut tempo = m.tempo.clone();
+            // Only beats that have been heard; the bar counter excludes the ones still ahead.
+            let ahead = m.beats.iter().filter(|b| **b > now).count() as u64;
+            tempo.count = tempo.count.saturating_sub(ahead);
+            let mut heard: Vec<f64> = m.beats.iter().copied().filter(|b| *b <= now).collect();
+            // Deep mode: beats and downbeats from the beat model.
+            let now_frame = a.now_frame();
+            if a.delay_frames > 0 && a.deep.covers(now_frame) && a.deep.beats.len() >= 3 {
+                let to_hop = |f: u64| f.saturating_sub(m.base_frame) as f64 / crate::music::HOP as f64;
+                let b: Vec<(u64, bool)> = a.deep.beats.iter().copied().filter(|b| b.0 <= now_frame).collect();
+                if b.len() >= 3 {
+                    let mut gaps: Vec<u64> = b.windows(2).rev().take(8).map(|w| w[1].0 - w[0].0).collect();
+                    gaps.sort_unstable();
+                    let median = gaps[gaps.len() / 2].max(1) as f32;
+                    tempo.period = median / crate::music::HOP as f32;
+                    tempo.bpm = 60.0 * crate::audio::DEEP_RATE as f32 / median;
+                    tempo.confidence = 1.0;
+                    // Bar position from the last downbeat.
+                    let since_down = b.iter().rev().take_while(|x| !x.1).count() as u64;
+                    tempo.count = since_down + 1;
+                    heard = b.iter().map(|x| to_hop(x.0)).collect();
+                }
+            }
+            (tempo, heard, onset, now, m.hop_rate.max(1.0), now.floor() as u64 + 1)
         };
         let painter = ui.painter_at(rect);
         let area = Rect::from_min_max(pos2(rect.left(), rect.top() + GRIP_CLEARANCE), rect.max).shrink(6.0);

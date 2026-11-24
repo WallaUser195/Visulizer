@@ -69,6 +69,13 @@ kick  = "#ff4fd8"
 snare = "#ffb347"
 hat   = "#00e5ff"
 
+[stems]
+# Deep mode stem colors.
+vocals = "#ff4fd8"
+drums  = "#ffb347"
+bass   = "#7b5cff"
+other  = "#00e5ff"
+
 [fx]
 glow        = 0.9
 glow_radius = 10.0

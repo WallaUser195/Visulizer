@@ -56,9 +56,17 @@ impl LoudnessView {
             let mut a = cx.analysis.lock();
             a.loudness_ctl.auto_reset_silence_secs = self.auto_reset_secs;
             let n = (self.history_secs as f64 * LOUDNESS_RATE) as usize;
-            let h = &a.loudness.history;
-            let history: Vec<(f32, f32)> = h.iter().skip(h.len().saturating_sub(n)).copied().collect();
-            (a.loudness.clone_summary(), history)
+            let all: Vec<(f32, f32)> = a.loudness_history_now().copied().collect();
+            let history: Vec<(f32, f32)> = all[all.len().saturating_sub(n)..].to_vec();
+            let mut l = a.loudness.clone_summary();
+            // Readouts for what's heard now (Deep mode delays the audio).
+            if let Some(&(m, s)) = all.last()
+                && a.delay_frames > 0
+            {
+                l.momentary = m;
+                l.short_term = s;
+            }
+            (l, history)
         };
 
         let painter = ui.painter_at(rect);

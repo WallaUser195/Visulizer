@@ -107,7 +107,7 @@ impl Waveform {
                 data.resize(cols * series.len(), [0.0; 4]);
             } else {
                 let bpc = self.window_secs as f64 * a.blocks_per_sec() / cols as f64;
-                let k_last = (a.total as f64 / bpc).floor() as i64;
+                let k_last = (a.now_block() as f64 / bpc).floor() as i64;
                 for &ch in series {
                     for c in 0..cols {
                         let k = k_last - (cols - 1 - c) as i64;

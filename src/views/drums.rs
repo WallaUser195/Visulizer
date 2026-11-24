@@ -44,14 +44,20 @@ impl Drums {
         }
         let theme = cx.theme;
         let ppp = ui.ctx().pixels_per_point();
-        let (hits, env, now, hop_rate, hops) = {
+        let (hits, env, now, hop_rate, hops, from_stems) = {
             let mut a = cx.analysis.lock();
             a.music.drum_sensitivity = self.sensitivity;
             a.music.kick_strictness = self.kick_strictness;
-            let m = &a.music;
+            a.deep.drums.drum_sensitivity = self.sensitivity;
+            a.deep.drums.kick_strictness = self.kick_strictness;
+            // Deep mode: hits from the separated drum stem (no bass or vocals to confuse them).
+            let now_frame = a.now_frame();
+            let from_stems = a.delay_frames > 0 && a.deep.covers(now_frame) && a.deep.drums.hops > 0;
+            let m = if from_stems { &a.deep.drums } else { &a.music };
             let n = (self.history_secs * m.hop_rate) as usize;
-            let env: [Vec<f32>; 3] = std::array::from_fn(|d| m.drum_env[d].iter().skip(m.drum_env[d].len().saturating_sub(n)).copied().collect());
-            (m.hits.iter().copied().collect::<Vec<_>>(), env, m.now_hops(a.frames), m.hop_rate.max(1.0), m.hops)
+            let now = m.now_hops(now_frame);
+            let env: [Vec<f32>; 3] = std::array::from_fn(|d| m.recent(&m.drum_env[d], now, n));
+            (m.hits.iter().copied().collect::<Vec<_>>(), env, now, m.hop_rate.max(1.0), now.floor() as u64 + 1, from_stems)
         };
         let color = |d: Drum| match d {
             Drum::Kick => theme.drums.kick,
@@ -135,6 +141,15 @@ impl Drums {
 
         // Labels.
         let painter = ui.painter_at(rect);
+        if from_stems {
+            painter.text(
+                rect.right_top() + egui::vec2(-4.0, 2.0),
+                Align2::RIGHT_TOP,
+                "from drum stem",
+                FontId::proportional(theme.style.font_size * 0.7),
+                theme.colors.text_dim.c32(),
+            );
+        }
         let font = FontId::proportional(theme.style.font_size * 0.8);
         for (i, d) in LANES.iter().enumerate() {
             let (c0, c1) = cross(i, 1.0);

@@ -99,12 +99,12 @@ impl Meter {
             let a = cx.analysis.lock();
             if a.generation != rt.generation {
                 rt.generation = a.generation;
-                rt.last_block = a.total;
+                rt.last_block = a.now_block();
             }
-            if a.total > rt.last_block {
+            if a.now_block() > rt.last_block {
                 let block_dt = BLOCK as f32 / a.rate.max(1) as f32;
                 let k = 1.0 - (-block_dt * 1000.0 / self.ppm_attack_ms.max(0.1)).exp();
-                for b in a.range(rt.last_block, a.total) {
+                for b in a.range(rt.last_block, a.now_block()) {
                     for (i, ch) in [CH_L, CH_R].into_iter().enumerate() {
                         let p = b.peak(ch);
                         if self.ballistics == Ballistics::Ppm {
@@ -124,7 +124,7 @@ impl Meter {
                 let n = ((self.rms_window_ms / 1000.0) as f64 * a.blocks_per_sec()).max(1.0) as u64;
                 let mut ss = [0.0f32; 2];
                 let mut count = 0usize;
-                for b in a.range(a.total.saturating_sub(n), a.total) {
+                for b in a.range(a.now_block().saturating_sub(n), a.now_block()) {
                     ss[0] += b.sumsq[CH_L];
                     ss[1] += b.sumsq[CH_R];
                     count += 1;
@@ -132,7 +132,7 @@ impl Meter {
                 if count > 0 {
                     new_rms = Some(ss.map(|s| db((s / (count * BLOCK) as f32).sqrt())));
                 }
-                rt.last_block = a.total;
+                rt.last_block = a.now_block();
             }
         }
 

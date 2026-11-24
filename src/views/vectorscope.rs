@@ -89,19 +89,19 @@ impl Vectorscope {
             if a.rate > 0 {
                 let window = (self.window_ms / 1000.0 * a.rate as f32) as u64;
                 let max_new = a.rate as u64 / 5;
-                let from = if trails && self.rt.last_frame > 0 && a.frames - self.rt.last_frame.min(a.frames) < max_new {
-                    self.rt.last_frame.saturating_sub(1).min(a.frames.saturating_sub(window))
+                let from = if trails && self.rt.last_frame > 0 && a.now_frame() - self.rt.last_frame.min(a.now_frame()) < max_new {
+                    self.rt.last_frame.saturating_sub(1).min(a.now_frame().saturating_sub(window))
                 } else {
-                    a.frames.saturating_sub(window)
+                    a.now_frame().saturating_sub(window)
                 };
                 self.rt.frames.clear();
-                a.copy_frames(from, a.frames, &mut self.rt.frames);
-                self.rt.last_frame = a.frames;
+                a.copy_frames(from, a.now_frame(), &mut self.rt.frames);
+                self.rt.last_frame = a.now_frame();
 
                 if self.show_correlation {
                     let n = (self.correlation_ms / 1000.0 * a.rate as f32) as usize;
                     let mut buf = Vec::with_capacity(n);
-                    a.copy_latest(n, &mut buf);
+                    a.copy_recent(n, &mut buf);
                     let (mut lr, mut ll, mut rr) = (0.0f64, 0.0f64, 0.0f64);
                     for f in &buf {
                         lr += (f[0] * f[1]) as f64;

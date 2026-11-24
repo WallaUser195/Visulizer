@@ -242,6 +242,7 @@ pub struct Theme {
     pub piano: PianoTheme,
     pub pitch: PitchTheme,
     pub drums: DrumsTheme,
+    pub stems: StemsTheme,
     pub fx: Fx,
 }
 
@@ -377,6 +378,16 @@ pub struct DrumsTheme {
     pub kick: Color,
     pub snare: Color,
     pub hat: Color,
+    pub glow: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StemsTheme {
+    pub vocals: Color,
+    pub drums: Color,
+    pub bass: Color,
+    pub other: Color,
     pub glow: f32,
 }
 

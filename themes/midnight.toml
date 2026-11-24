@@ -114,6 +114,14 @@ snare = "#e0af68"
 hat   = "#7dcfff"
 glow  = 1.3
 
+[stems]
+# Deep mode stem colors.
+vocals = "#bb9af7"
+drums  = "#f7768e"
+bass   = "#e0af68"
+other  = "#7dcfff"
+glow   = 1.0
+
 [fx]
 # Glow: a soft bloom around bright drawing. Each view kind above has its own `glow` multiplier,
 # and each module can scale or disable it in its settings.

@@ -7,6 +7,8 @@ use egui::{Align2, FontId, Rect, Response, Sense, Stroke, Ui, pos2};
 use serde::{Deserialize, Serialize};
 
 use super::{FxSettings, ViewCtx, hz_to_midi, is_black_key, note_name, slider};
+use crate::gpu::bars::{Bar, BarBatch};
+use crate::music::Pitch;
 use crate::gpu::lines::LineBatch;
 use crate::gpu::{Layer, SceneCallback, size_px};
 
@@ -30,6 +32,10 @@ pub struct PitchView {
     /// Hide pitch estimates less certain than this.
     pub min_confidence: f32,
     pub show_tuner: bool,
+    /// Draw each held note as a bar in its lane (like a piano roll) under the pitch curve.
+    pub note_bars: bool,
+    /// Shortest held pitch drawn as a note bar.
+    pub min_note_ms: f32,
     pub fx: FxSettings,
 }
 
@@ -42,6 +48,8 @@ impl Default for PitchView {
             history_secs: 8.0,
             min_confidence: 0.35,
             show_tuner: true,
+            note_bars: true,
+            min_note_ms: 90.0,
             fx: FxSettings::default(),
         }
     }
@@ -65,8 +73,22 @@ impl PitchView {
                 Source::Bass => &m.bass,
                 Source::Solo => &m.pitch,
             };
-            let p: Vec<_> = src.iter().skip(src.len().saturating_sub(n)).copied().collect();
-            (p, m.hop_rate.max(1.0))
+            let now_frame = a.now_frame();
+            // Deep mode: the vocal pitch model on the separated vocal stem (100 values/s).
+            if self.source == Source::Melody && a.delay_frames > 0 && a.deep.covers(now_frame) && !a.deep.vocals.is_empty() {
+                let n = (self.history_secs * 100.0) as usize;
+                let heard: Vec<Pitch> = a
+                    .deep
+                    .vocals
+                    .iter()
+                    .filter(|v| v.0 <= now_frame)
+                    .map(|&(_, f0, c)| Pitch { f0, confidence: c })
+                    .collect();
+                (heard[heard.len().saturating_sub(n)..].to_vec(), 100.0)
+            } else {
+                let p: Vec<_> = m.recent(src, a.now_hop(), n);
+                (p, m.hop_rate.max(1.0))
+            }
         };
 
         // Piano-roll background: darker rows for black keys, labels on C.
@@ -96,6 +118,32 @@ impl PitchView {
         let y_of = |midi: f32| -> f32 { -1.0 + 2.0 * ((midi - lo + 0.5) / (hi - lo + 1.0)) };
         let width = theme.pitch.line_width * ppp;
         let mut layers = Vec::new();
+        // Note bars: runs of the same rounded note held long enough.
+        if self.note_bars {
+            let min_len = (self.min_note_ms / 1000.0 * hop_rate).max(1.0) as usize;
+            let row = 2.0 / (hi - lo + 1.0);
+            let mut bars = Vec::new();
+            let mut i = 0;
+            while i < pitches.len() {
+                let note = |p: &Pitch| (p.f0 > 0.0 && p.confidence >= self.min_confidence).then(|| hz_to_midi(p.f0).round() as i32);
+                let Some(n) = note(&pitches[i]) else {
+                    i += 1;
+                    continue;
+                };
+                let mut j = i + 1;
+                while j < pitches.len() && note(&pitches[j]) == Some(n) {
+                    j += 1;
+                }
+                if j - i >= min_len {
+                    let mut c = theme.notes[n.rem_euclid(12) as usize].f32();
+                    c[3] *= 0.45;
+                    let y0 = -1.0 + (n as f32 - lo) * row;
+                    bars.push(Bar { rect: [x_of(i), y0 + row * 0.1, x_of(j - 1), y0 + row * 0.9], color: c });
+                }
+                i = j;
+            }
+            layers.push(Layer::Bars(BarBatch { bars, gradient: theme.spectrum.gradient.clone(), y_range: [-1.0, 1.0], opacity: 1.0 }));
+        }
         let mut run: Option<(i32, LineBatch)> = None;
         let mut prev_midi: Option<f32> = None;
         for (i, p) in pitches.iter().enumerate() {
@@ -162,7 +210,7 @@ impl PitchView {
             ui,
             "Follow",
             &mut self.source,
-            &[(Source::Melody, "Melody (vocals, center)"), (Source::Bass, "Bass line"), (Source::Solo, "Solo instrument / voice")],
+            &[(Source::Melody, "Melody / vocals (Deep: vocal stem)"), (Source::Bass, "Bass line"), (Source::Solo, "Solo instrument / voice")],
         );
         slider(ui, "Lowest note", &mut self.low_note, 24.0..=72.0, "", 1.0).on_hover_text(note_name(self.low_note.round() as i32));
         slider(ui, "Highest note", &mut self.high_note, 48.0..=96.0, "", 1.0).on_hover_text(note_name(self.high_note.round() as i32));
@@ -170,6 +218,10 @@ impl PitchView {
         slider(ui, "Min confidence", &mut self.min_confidence, 0.0..=1.0, "", 0.05)
             .on_hover_text("Raise to hide shaky estimates (common on full mixes).");
         ui.checkbox(&mut self.show_tuner, "Tuner readout");
+        ui.checkbox(&mut self.note_bars, "Note bars (piano roll)");
+        ui.add_enabled_ui(self.note_bars, |ui| {
+            slider(ui, "  Shortest note", &mut self.min_note_ms, 20.0..=400.0, " ms", 10.0);
+        });
         ui.separator();
         self.fx.ui(ui);
         if ui.button("Reset to defaults").clicked() {

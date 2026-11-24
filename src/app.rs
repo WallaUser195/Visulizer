@@ -23,6 +23,11 @@ pub struct VizApp {
     preset_with_theme: bool,
     audio: AudioHandle,
     nowplaying: crate::nowplaying::Watcher,
+    /// Deep mode's model worker while Deep mode is on.
+    worker: Option<crate::ml::Worker>,
+    /// Deep mode is on; the preset to go back to when it's turned off.
+    deep: Option<Option<String>>,
+    deep_error: Option<String>,
     analysis: Analysis,
     saved: (String, String),
     last_save_check: f64,
@@ -117,12 +122,30 @@ fn default_presets() -> Vec<(&'static str, Preset)> {
         ),
         leaf(6, View::Piano(Default::default())),
     );
+    // Deep mode: model-powered views, piano roll along the bottom.
+    let deep = split(
+        Axis::Column,
+        0.62,
+        split(
+            Axis::Row,
+            0.32,
+            leaf(1, View::Stems(Default::default())),
+            split(
+                Axis::Row,
+                0.55,
+                leaf(2, View::Pitch(Default::default())),
+                split(Axis::Column, 0.45, leaf(3, View::Beat(Default::default())), leaf(4, View::Drums(Default::default()))),
+            ),
+        ),
+        leaf(5, View::Piano(Default::default())),
+    );
     vec![
         ("Main", Preset { layout: default_layout(), theme: None }),
         ("Minimal", Preset { layout: Layout::single(View::Waveform(minimal)), theme: None }),
         ("Studio", Preset { layout: Layout { root: Some(*studio), floating: vec![] }, theme: None }),
         ("Debug", Preset { layout: Layout { root: Some(*debug), floating: vec![] }, theme: None }),
         ("Musical", Preset { layout: Layout { root: Some(*musical), floating: vec![] }, theme: None }),
+        ("Deep", Preset { layout: Layout { root: Some(*deep), floating: vec![] }, theme: None }),
     ]
 }
 
@@ -172,11 +195,18 @@ impl VizApp {
             preset_with_theme: false,
             audio,
             nowplaying,
+            worker: None,
+            deep: None,
+            deep_error: None,
             analysis,
             saved,
             last_save_check: 0.0,
         };
         app.update_modified();
+        // For testing without clicking: start in Deep mode.
+        if std::env::var_os("VISUALIZER_DEEP").is_some() {
+            app.set_deep(&cc.egui_ctx, true);
+        }
         Ok(app)
     }
 
@@ -278,6 +308,9 @@ impl VizApp {
             }
         });
         if sel != self.config.source {
+            if self.deep.is_some() {
+                self.set_deep(ui.ctx(), false);
+            }
             self.audio.select(sel.clone());
             *self.nowplaying.hint.lock() = mpris_hint(&sel);
             self.config.source = sel;
@@ -414,6 +447,10 @@ impl VizApp {
                 .on_hover_text("Off: one gain per song (keeps quiet and loud parts of a song different). On: follows the last 3 seconds.");
             let now = self.analysis.shared.lock().auto_gain_db;
             ui.label(format!("Current: {now:+.1} dB"));
+            ui.separator();
+            ui.strong("Deep mode");
+            crate::views::slider(ui, "Delay", &mut self.config.deep_delay_secs, 4.0..=12.0, " s", 0.5)
+                .on_hover_text("How far Spotify's audio is delayed in Deep mode. More = models see more ahead. Applies next time Deep mode is turned on.");
         })
         .0
         .on_hover_text("Global settings");
@@ -422,6 +459,8 @@ impl VizApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             self.source_picker(ui);
+            ui.separator();
+            self.deep_toggle(ui);
             ui.separator();
             self.preset_picker(ui);
             self.theme_picker(ui);
@@ -446,6 +485,65 @@ impl VizApp {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.settings_menu(ui));
         });
+    }
+
+    fn set_deep(&mut self, ctx: &egui::Context, on: bool) {
+        if on && self.deep.is_none() {
+            let delay = self.config.deep_delay_secs.clamp(2.0, 15.0);
+            self.audio.set_deep(Some(delay));
+            self.analysis.shared.lock().delay_frames = (delay * crate::audio::DEEP_RATE as f32) as u64;
+            self.deep_error = None;
+            match crate::ml::Worker::start(self.analysis.shared.clone()) {
+                Ok(w) => self.worker = Some(w),
+                Err(e) => self.deep_error = Some(format!("{e:#}")),
+            }
+            self.deep = Some(self.config.preset.clone());
+            if self.presets.names.iter().any(|n| n == "Deep") {
+                self.apply_preset(ctx, "Deep");
+            }
+        } else if !on && let Some(previous) = self.deep.take() {
+            self.audio.set_deep(None);
+            self.worker = None; // stops the process
+            {
+                let mut a = self.analysis.shared.lock();
+                a.delay_frames = 0;
+                a.ml_tx = None;
+                a.deep.running = false;
+            }
+            if let Some(p) = previous {
+                self.apply_preset(ctx, &p);
+            }
+        }
+    }
+
+    fn deep_toggle(&mut self, ui: &mut egui::Ui) {
+        let colors = self.themes.current.colors.clone();
+        let allowed = matches!(self.config.source, SourceSel::App { .. });
+        let on = self.deep.is_some();
+        let label = if on { RichText::new("Deep").color(colors.accent.c32()).strong() } else { RichText::new("Deep") };
+        let resp = ui
+            .add_enabled(allowed || on, egui::Button::selectable(on, label))
+            .on_hover_text(format!(
+                "Deep mode: delays the app's audio by {:.0} s so stem separation and trained models (drums, vocal pitch, notes, beats) can look ahead. Only for an app source (Spotify).",
+                self.config.deep_delay_secs
+            ))
+            .on_disabled_hover_text("Deep mode needs an app as the source (e.g. Spotify).");
+        if resp.clicked() {
+            self.set_deep(ui.ctx(), !on);
+        }
+        if on {
+            let (status, load) = {
+                let a = self.analysis.shared.lock();
+                (a.deep.status.clone(), a.deep.load)
+            };
+            let text = match &self.deep_error {
+                Some(e) => e.clone(),
+                None if status == "Running" => format!("models {:.0}% busy", load / 2.0 * 100.0),
+                None => status,
+            };
+            let col = if self.deep_error.is_some() || text.starts_with("Error") { colors.clip.c32() } else { colors.text_dim.c32() };
+            ui.label(RichText::new(text).small().color(col));
+        }
     }
 
     fn hotkeys(&mut self, ctx: &egui::Context) {

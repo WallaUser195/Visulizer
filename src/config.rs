@@ -19,6 +19,8 @@ pub struct Config {
     pub preset: Option<String>,
     /// Global loudness-based auto gain used by views that enable it.
     pub auto_gain: crate::analysis::AutoGainConfig,
+    /// Deep mode: how far the audio is delayed so the models can look ahead (seconds).
+    pub deep_delay_secs: f32,
 }
 
 impl Default for Config {
@@ -28,6 +30,7 @@ impl Default for Config {
             source: SourceSel::default(),
             preset: None,
             auto_gain: Default::default(),
+            deep_delay_secs: 6.0,
         }
     }
 }

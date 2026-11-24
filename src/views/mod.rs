@@ -16,6 +16,7 @@ pub mod pitch;
 pub mod scope;
 pub mod spectrogram;
 pub mod spectrum;
+pub mod stems;
 pub mod vectorscope;
 pub mod vu;
 pub mod waveform;
@@ -43,6 +44,7 @@ pub enum View {
     Pitch(pitch::PitchView),
     Beat(beat::Beat),
     Drums(drums::Drums),
+    Stems(stems::Stems),
 }
 
 /// Space at the top of a module kept clear of important content, so the module's grip
@@ -85,6 +87,7 @@ pub const KINDS: &[(&str, fn() -> View)] = &[
     ("Pitch", || View::Pitch(Default::default())),
     ("Beat & tempo", || View::Beat(Default::default())),
     ("Drums", || View::Drums(Default::default())),
+    ("Stems (Deep)", || View::Stems(Default::default())),
 ];
 
 impl View {
@@ -103,6 +106,7 @@ impl View {
             View::Pitch(_) => "Pitch",
             View::Beat(_) => "Beat & tempo",
             View::Drums(_) => "Drums",
+            View::Stems(_) => "Stems",
         }
     }
 
@@ -122,6 +126,7 @@ impl View {
             View::Pitch(v) => v.ui(ui, cx, id),
             View::Beat(v) => v.ui(ui, cx),
             View::Drums(v) => v.ui(ui, cx, id),
+            View::Stems(v) => v.ui(ui, cx, id),
         };
         // Stays open while adjusting; closes on a click outside the menu.
         egui::Popup::context_menu(&resp)
@@ -145,6 +150,7 @@ impl View {
             View::Pitch(v) => v.settings_ui(ui),
             View::Beat(v) => v.settings_ui(ui),
             View::Drums(v) => v.settings_ui(ui),
+            View::Stems(v) => v.settings_ui(ui),
         }
     }
 }

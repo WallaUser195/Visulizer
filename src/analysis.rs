@@ -21,8 +21,9 @@ use parking_lot::Mutex;
 pub const BLOCK: usize = 32;
 /// How much block history to keep.
 pub const HISTORY_SECS: f64 = 65.0;
-/// Raw sample history length in frames (power of two). About 5.5 s at 48 kHz.
-pub const RAW_FRAMES: usize = 1 << 18;
+/// Raw sample history length in frames (power of two). About 22 s at 48 kHz (room for
+/// Deep mode's delay plus analysis windows).
+pub const RAW_FRAMES: usize = 1 << 20;
 /// Loudness values are published at this rate (Hz), and the history is kept at this resolution.
 pub const LOUDNESS_RATE: f64 = 10.0;
 /// One hour of loudness history.
@@ -135,6 +136,9 @@ impl Default for AutoGainConfig {
 pub struct AnalysisShared {
     /// Current global auto gain in dB (see `AutoGainConfig`).
     pub auto_gain_db: f32,
+    /// Deep mode: how far behind the newest audio the listener is. Views show "now" =
+    /// newest − delay, so they line up with what's heard.
+    pub delay_frames: u64,
     pub auto_gain_cfg: AutoGainConfig,
     pub rate: u32,
     /// Total number of blocks ever pushed (absolute index of the next block).
@@ -149,6 +153,10 @@ pub struct AnalysisShared {
     pub music: crate::music::MusicShared,
     /// Set by the now-playing watcher when the song changes; handled by the analysis thread.
     pub track_change: Option<crate::nowplaying::Track>,
+    /// Deep mode model results (stems, vocal pitch, notes, beats).
+    pub deep: crate::ml::DeepShared,
+    /// Deep mode: captured audio is forwarded to the model worker through this.
+    pub ml_tx: Option<crossbeam_channel::Sender<(u64, Vec<[f32; 2]>)>>,
     /// Remembered loudness of the current song (from the track cache), used by auto gain
     /// until enough of the song has been measured.
     pub lufs_hint: Option<f32>,
@@ -160,6 +168,7 @@ impl AnalysisShared {
     pub fn new() -> Self {
         AnalysisShared {
             auto_gain_db: 0.0,
+            delay_frames: 0,
             auto_gain_cfg: AutoGainConfig::default(),
             rate: 0,
             total: 0,
@@ -169,10 +178,40 @@ impl AnalysisShared {
             loudness_ctl: LoudnessControl::default(),
             music: Default::default(),
             track_change: None,
+            deep: Default::default(),
+            ml_tx: None,
             lufs_hint: None,
             ring: Vec::new(),
             raw: vec![[0.0; 2]; RAW_FRAMES],
         }
+    }
+
+    /// The frame being heard right now (newest frame, minus Deep mode's delay).
+    pub fn now_frame(&self) -> u64 {
+        self.frames.saturating_sub(self.delay_frames)
+    }
+
+    /// The block being heard right now.
+    pub fn now_block(&self) -> u64 {
+        self.total.saturating_sub(self.delay_frames / BLOCK as u64)
+    }
+
+    /// The music analysis hop being heard right now (fractional).
+    pub fn now_hop(&self) -> f64 {
+        self.music.now_hops(self.now_frame())
+    }
+
+    /// Loudness history entries up to now (skipping ones that are still "in the future").
+    pub fn loudness_history_now(&self) -> impl Iterator<Item = &(f32, f32)> {
+        let lag = (self.delay_frames as f64 / self.rate.max(1) as f64 * LOUDNESS_RATE) as usize;
+        let h = &self.loudness.history;
+        h.iter().take(h.len().saturating_sub(lag))
+    }
+
+    /// Append the `n` frames ending at now to `out`. Returns the index of the first frame copied.
+    pub fn copy_recent(&self, n: usize, out: &mut Vec<[f32; 2]>) -> u64 {
+        let now = self.now_frame();
+        self.copy_frames(now.saturating_sub(n as u64), now, out)
     }
 
     pub fn blocks_per_sec(&self) -> f64 {
@@ -216,10 +255,6 @@ impl AnalysisShared {
         from
     }
 
-    /// Append the newest `n` frames to `out`. Returns the index of the first frame copied.
-    pub fn copy_latest(&self, n: usize, out: &mut Vec<[f32; 2]>) -> u64 {
-        self.copy_frames(self.frames.saturating_sub(n as u64), self.frames, out)
-    }
 
     fn reset(&mut self, rate: u32) {
         let cap = ((rate as f64 / BLOCK as f64) * HISTORY_SECS).ceil() as usize;
@@ -518,7 +553,11 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
                             for b in blocks.drain(..) {
                                 s.push_block(b);
                             }
+                            let start = s.frames;
                             s.push_frames(&frames);
+                            if let Some(tx) = &s.ml_tx {
+                                let _ = tx.try_send((start, frames.clone()));
+                            }
                         }
                         if let Some(l) = &mut loud {
                             l.feed(frames.as_flattened(), &shared);
@@ -547,7 +586,7 @@ mod tests {
         let frames: Vec<[f32; 2]> = (0..n).map(|i| [i as f32, 0.0]).collect();
         s.push_frames(&frames);
         let mut out = Vec::new();
-        let first = s.copy_latest(10, &mut out);
+        let first = s.copy_recent(10, &mut out);
         assert_eq!(first, n as u64 - 10);
         assert_eq!(out.iter().map(|f| f[0] as usize).collect::<Vec<_>>(), (n - 10..n).collect::<Vec<_>>());
         out.clear();

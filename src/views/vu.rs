@@ -78,14 +78,14 @@ impl Vu {
             let a = cx.analysis.lock();
             if a.generation != self.rt.generation {
                 self.rt.generation = a.generation;
-                self.rt.last_block = a.total;
+                self.rt.last_block = a.now_block();
             }
             let from = self.rt.last_block.max(a.oldest());
             let d = a
-                .range(from, a.total)
+                .range(from, a.now_block())
                 .map(|b| chans.map(|ch| (b.sumsq[ch] / BLOCK as f32).sqrt() / reference / FULL_SCALE))
                 .collect();
-            self.rt.last_block = a.total;
+            self.rt.last_block = a.now_block();
             (d, if a.rate > 0 { BLOCK as f32 / a.rate as f32 } else { 0.001 })
         };
         if drives.is_empty() {

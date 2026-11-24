@@ -65,7 +65,26 @@ Switch to "Everything" for a classic spectrogram. Frequency axes default to **Me
 piano-like equal octaves.
 
 Default presets (alphabetical = hotkey order): **Debug** (every view), **Main** (waveform + meter),
-**Minimal**, **Musical** (the musical views), **Studio** (analysis views). New default presets are added once; deleting one sticks.
+**Minimal**, **Musical** (the musical views), **Studio** (analysis views), and **Deep** (used by
+Deep mode). New default presets are added once; deleting one sticks.
+
+## Deep mode (Spotify)
+
+The **Deep** button in the top bar (app sources only) routes the app's audio through the
+visualizer and delays it by 6 s (Settings → Deep mode → Delay). With that head start, trained
+models run on the GPU and every view still lines up with what you hear:
+
+- **Demucs** splits the song into vocals, drums, bass and other (**Stems** view)
+- **Drums** come from the drum stem alone, so bass and vocals no longer leak into the lanes
+- **CREPE** tracks the vocal pitch on the vocal stem (**Pitch** view → Melody/vocals), drawn
+  as note bars with the pitch curve on top
+- **Basic Pitch** finds notes in everything except drums (**Piano** roll)
+- **Beat This!** finds beats and the real first beat of each bar (**Beat** view)
+
+Turning Deep on switches to the **Deep** preset; turning it off restores Spotify's normal output
+and your previous preset. Play/pause/skip are heard after the delay. The models live in
+`~/.local/share/visualizer/venv` (about 6 GB; delete the folder to remove them). If the app
+closes unexpectedly, Spotify falls back to its normal output on its own.
 
 ## Files (`~/.config/visualizer/`)
 

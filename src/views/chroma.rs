@@ -52,13 +52,18 @@ impl Chroma {
         let (chroma, key, hist) = {
             let a = cx.analysis.lock();
             let m = &a.music;
-            let hist: Vec<[f32; 12]> = if self.style == Style::History {
-                let n = (self.history_secs * m.hop_rate) as usize;
-                m.chroma_hist.iter().skip(m.chroma_hist.len().saturating_sub(n)).copied().collect()
-            } else {
-                Vec::new()
-            };
-            (m.chroma, m.key, hist)
+            let now = a.now_hop();
+            let n = if self.style == Style::History { (self.history_secs * m.hop_rate) as usize } else { 1 };
+            let hist: Vec<[f32; 12]> = m.recent(&m.chroma_hist, now, n);
+            // Current chroma: average of the last ~120 ms heard.
+            let last = m.recent(&m.chroma_hist, now, (0.12 * m.hop_rate).max(1.0) as usize);
+            let mut cur = [0.0f32; 12];
+            for c in &last {
+                for i in 0..12 {
+                    cur[i] += c[i] / last.len() as f32;
+                }
+            }
+            (cur, m.key, hist)
         };
         let shape = |v: f32| v.clamp(0.0, 1.0).powf(self.contrast.max(0.1));
         let painter = ui.painter_at(rect);

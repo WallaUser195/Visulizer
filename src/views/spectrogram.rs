@@ -153,16 +153,16 @@ impl Spectrogram {
                 if a.generation != rt.generation || hop != rt.hop || rt.next_frame == 0 {
                     rt.generation = a.generation;
                     rt.hop = hop;
-                    rt.next_frame = a.frames.max(1);
+                    rt.next_frame = a.now_frame().max(1);
                     rt.filled = 0;
                 }
                 // Too far behind (e.g. view was hidden): skip ahead instead of catching up.
                 let max_pending = visible as u64;
-                if a.frames > rt.next_frame + max_pending * hop {
-                    rt.next_frame = a.frames - max_pending * hop;
+                if a.now_frame() > rt.next_frame + max_pending * hop {
+                    rt.next_frame = a.now_frame() - max_pending * hop;
                 }
-                if a.frames >= rt.next_frame {
-                    let last = rt.next_frame + (a.frames - rt.next_frame) / hop * hop;
+                if a.now_frame() >= rt.next_frame {
+                    let last = rt.next_frame + (a.now_frame() - rt.next_frame) / hop * hop;
                     rt.frames.clear();
                     let start = rt.next_frame.saturating_sub(n_fft as u64);
                     let first = a.copy_frames(start, last, &mut rt.frames);

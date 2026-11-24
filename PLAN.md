@@ -138,12 +138,18 @@ Notes from Phase 2:
 - [x] Melody (center-weighted, 150–1000 Hz) and bass (35–250 Hz) pitch lines; YIN kept as "Solo"
 - Tests: bass line → no kicks; C–F–G–C → C major; C–E–G triad → exactly 60/64/67; centered G4 over wide pad; 55 Hz bass
 
-### Phase 3 — ML + insert mode (consider Fable 5.2 here)
-- [ ] Insert mode with lookahead delay (3–4)
-- [ ] Polyphonic piano roll via Basic Pitch (ONNX) (4)
-- [ ] Drums level 2: NMF with drum templates (3–4)
-- [ ] Drums level 3: CRNN drum transcription (ONNX) (4–5)
-- [ ] Offline evaluation harness: labelled test tracks → precision/recall per drum (needed for tuning)
+### Phase 3 — Deep mode: delay + trained models ✅ (first version)
+- [x] Insert mode: the app is a virtual sink ("Visualizer (Deep mode)"); the selected app is moved
+      onto it via PipeWire's default metadata (target.object); delayed playback (default 6 s)
+      to the normal output; the delay holds across pauses so it never drifts
+- [x] Every view reads at "now" = newest − delay (`now_frame`, `now_block`, `now_hop`)
+- [x] Python model worker (ml/worker.py, venv in ~/.local/share/visualizer): 2 s regions with
+      2 s / 1.5 s context; Demucs htdemucs stems, CREPE vocal pitch, Basic Pitch notes (ONNX,
+      CPU), Beat This! beats/downbeats; ~0.5 s per 2 s region on the RTX 4060
+- [x] Drums from the drum stem (drums-only analyzer); Piano roll from Basic Pitch; Pitch view
+      from CREPE with note bars; Beat view from Beat This!; new Stems view; Deep preset
+- Next: tune on real songs; consider a trained drum-transcription model on the drum stem;
+  per-stem spectrogram/chroma; key from the harmonic stems
 
 ### Phase 4 — Listening mode
 - [ ] Widget/overlay mode (transparent, borderless, always on top)

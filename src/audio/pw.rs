@@ -15,6 +15,7 @@ use pw::spa::param::format_utils;
 use pw::spa::pod::Pod;
 use pw::types::ObjectType;
 
+use super::deep::{self, Deep};
 use super::{AudioShared, Command, NodeClass, NodeInfo, SourceSel, StreamStatus};
 use crate::analysis::AnalysisMsg;
 
@@ -54,6 +55,9 @@ struct State {
     shared: Arc<Mutex<AudioShared>>,
     analysis_tx: crossbeam_channel::Sender<AnalysisMsg>,
     repaint: Box<dyn Fn()>,
+    /// PipeWire's "default" metadata: used to move streams (like pavucontrol does).
+    metadata: Option<pw::metadata::Metadata>,
+    deep: Option<Deep>,
 }
 
 pub(super) fn run(
@@ -77,6 +81,8 @@ pub(super) fn run(
         shared,
         analysis_tx,
         repaint,
+        metadata: None,
+        deep: None,
     }));
     state.borrow_mut().reconcile();
 
@@ -84,11 +90,28 @@ pub(super) fn run(
         .add_listener_local()
         .global({
             let state = state.clone();
+            let registry = registry.clone();
             move |g| {
+                let Some(props) = g.props else { return };
+                if g.type_ == ObjectType::Metadata && props.get("metadata.name") == Some("default") {
+                    match registry.bind::<pw::metadata::Metadata, _>(g) {
+                        Ok(m) => state.borrow_mut().metadata = Some(m),
+                        Err(e) => log::warn!("cannot bind default metadata: {e}"),
+                    }
+                    return;
+                }
                 if g.type_ != ObjectType::Node {
                     return;
                 }
-                let Some(props) = g.props else { return };
+                if props.get("node.name") == Some(deep::SINK_NAME) {
+                    let serial = props.get("object.serial").and_then(|s| s.parse().ok());
+                    let mut st = state.borrow_mut();
+                    if let Some(d) = st.deep.as_mut() {
+                        d.sink_serial = serial;
+                    }
+                    st.reconcile();
+                    return;
+                }
                 if let Some(info) = parse_node(g.id, props) {
                     state.borrow_mut().add_node(info);
                 }
@@ -105,11 +128,13 @@ pub(super) fn run(
         let ml = mainloop.clone();
         move |cmd| match cmd {
             Command::Select(sel) => state.borrow_mut().select(sel),
+            Command::Deep(delay) => state.borrow_mut().set_deep(delay),
             Command::Quit => ml.quit(),
         }
     });
 
     mainloop.run();
+    state.borrow_mut().set_deep(None);
     state.borrow_mut().disconnect();
     Ok(())
 }
@@ -122,7 +147,7 @@ fn parse_node(id: u32, props: &spa::utils::dict::DictRef) -> Option<NodeInfo> {
         _ => return None,
     };
     let node_name = props.get("node.name").unwrap_or_default().to_string();
-    if node_name == OUR_NODE_NAME {
+    if [OUR_NODE_NAME, deep::SINK_NAME, deep::OUT_NAME].contains(&node_name.as_str()) {
         return None;
     }
     Some(NodeInfo {
@@ -193,7 +218,74 @@ impl State {
         }
     }
 
+    fn set_deep(&mut self, delay: Option<f32>) {
+        match delay {
+            Some(d) if self.deep.is_none() => {
+                // Analysis now comes from our sink, not the tap.
+                self.disconnect();
+                match deep::start(&self.core, d, &self.analysis_tx) {
+                    Ok(deep) => self.deep = Some(deep),
+                    Err(e) => self.set_status(StreamStatus::Error(format!("Deep mode: {e:#}"))),
+                }
+            }
+            None => {
+                if let Some(mut d) = self.deep.take() {
+                    // Hand the moved streams back to the default output, then remove our nodes.
+                    if let Some(md) = &self.metadata {
+                        for id in &d.moved {
+                            md.set_property(*id, "target.object", None, None);
+                        }
+                    }
+                    d.stop();
+                    log::info!("deep mode off");
+                }
+            }
+            _ => {}
+        }
+        {
+            let mut s = self.shared.lock();
+            s.deep_delay = self.deep.as_ref().map(|d| d.delay_secs);
+            if self.deep.is_some() {
+                s.rate = deep::RATE;
+                s.channels = 2;
+            }
+        }
+        self.reconcile();
+    }
+
+    /// Deep mode: keep the selected app's streams pointed at our sink.
+    fn reconcile_deep(&mut self) {
+        let Some(deep) = self.deep.as_mut() else { return };
+        let label = match &self.selection {
+            SourceSel::App { name } => name.clone(),
+            _ => "source".into(),
+        };
+        let (Some(serial), Some(md)) = (deep.sink_serial, &self.metadata) else {
+            self.shared.lock().status = StreamStatus::Connecting(label);
+            return;
+        };
+        let targets: Vec<u32> = match &self.selection {
+            SourceSel::App { name } => self.nodes.values().filter(|n| n.matches_app(name)).map(|n| n.id).collect(),
+            _ => vec![],
+        };
+        for id in &targets {
+            if !deep.moved.contains(id) {
+                md.set_property(*id, "target.object", Some("Spa:Id"), Some(&serial.to_string()));
+                deep.moved.push(*id);
+                log::info!("deep mode: moved node {id} onto the delay sink");
+            }
+        }
+        deep.moved.retain(|id| self.nodes.contains_key(id));
+        let status = if targets.is_empty() { StreamStatus::Waiting(label) } else { StreamStatus::Streaming(format!("{label} (Deep)")) };
+        self.shared.lock().status = status;
+        (self.repaint)();
+    }
+
     fn reconcile(&mut self) {
+        if self.deep.is_some() {
+            self.reconcile_deep();
+            return;
+        }
         match self.desired() {
             Err(waiting_for) => {
                 self.disconnect();

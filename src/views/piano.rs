@@ -115,7 +115,7 @@ impl Piano {
         rt.frames.clear();
         let rate = {
             let a = cx.analysis.lock();
-            a.copy_latest(n_fft, &mut rt.frames);
+            a.copy_recent(n_fft, &mut rt.frames);
             a.rate
         };
         let auto = if self.auto_gain { cx.auto_gain_db } else { 0.0 };
@@ -128,9 +128,40 @@ impl Piano {
             }
             let m = &a.music;
             let span = (self.roll_secs * m.hop_rate) as u64;
-            let first = m.hops.saturating_sub(span);
-            let hist: Vec<_> = m.note_history.iter().filter(|n| n.end_hop.unwrap_or(u64::MAX) >= first).copied().collect();
-            (m.notes_on.clone(), hist, m.now_hops(a.frames), m.hop_rate.max(1.0))
+            let now = a.now_hop();
+            let first = (now as u64).saturating_sub(span);
+            // Notes that have started by now; ones that ended after now are still sounding.
+            let mut hist = Vec::new();
+            let mut on = Vec::new();
+            // Deep mode: notes from the note model (Basic Pitch on the non-drum stems).
+            let now_frame = a.now_frame();
+            let deep_notes: Vec<crate::music::NoteEvent> = if a.delay_frames > 0 && a.deep.covers(now_frame) {
+                let base = m.base_frame;
+                let to_hop = |f: u64| f.saturating_sub(base) / crate::music::HOP as u64;
+                a.deep
+                    .notes
+                    .iter()
+                    .map(|n| crate::music::NoteEvent { midi: n.midi, start_hop: to_hop(n.start), end_hop: Some(to_hop(n.end)), strength: n.amp.clamp(0.0, 1.0) })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let source: Vec<crate::music::NoteEvent> = if deep_notes.is_empty() {
+                m.note_history.iter().chain(m.notes_on.iter()).copied().collect()
+            } else {
+                deep_notes
+            };
+            for n in &source {
+                if n.start_hop as f64 > now || n.end_hop.unwrap_or(u64::MAX) < first {
+                    continue;
+                }
+                if n.end_hop.is_none_or(|e| e as f64 >= now) {
+                    on.push(crate::music::NoteEvent { end_hop: None, ..*n });
+                } else {
+                    hist.push(*n);
+                }
+            }
+            (on, hist, now, m.hop_rate.max(1.0))
         };
         if self.mode == Mode::Notes {
             // Note strength (0..1) mapped onto the dB scale so the same lighting code applies.
