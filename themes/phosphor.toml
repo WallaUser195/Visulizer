@@ -1,0 +1,33 @@
+inherits = "midnight"
+name = "Phosphor"
+
+[colors]
+background = "#030803"
+panel      = "#071007"
+panel_alt  = "#11261a"
+text       = "#8dff9e"
+text_dim   = "#3f7a48"
+accent     = "#33ff66"
+grid       = "#33ff6614"
+warn       = "#ccff33"
+clip       = "#ff5533"
+
+[style]
+corner_radius = 2.0
+
+[waveform]
+gradient    = ["#0f5c22", "#33ff66@0.6", "#d6ffe0"]
+left        = "#33ff66cc"
+right       = "#a6ff33cc"
+rms_color   = "#d6ffe0"
+rms_mix     = 0.5
+center_line = "#33ff6626"
+
+[meter]
+gradient  = ["#1f8a3a", "#33ff66@0.75", "#ccff33@0.9", "#ff5533"]
+track     = "#33ff660d"
+peak_hold = "#d6ffe0"
+
+[fx]
+glow        = 0.8
+persistence = 0.6

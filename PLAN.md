@@ -18,7 +18,7 @@ this one computer: no packaging, no cross-platform work.
 | Language | Rust (stable) |
 | Audio | `pipewire` crate (native API; no PulseAudio or JACK shims) |
 | Rendering | `wgpu` (Vulkan) with custom WGSL shaders for every view |
-| UI shell | `egui` + `egui_dock` (dockable panels), themed from the same theme file |
+| UI shell | `egui` + our own module layout (split tree, grip drag-and-drop, pop-out windows), themed from the same theme file |
 | DSP | `rustfft`, `ebur128`, hand-written constant-Q, pYIN and onset code |
 | ML (later) | `ort` (ONNX Runtime, CUDA or CPU) |
 | Config | Human-editable TOML in `~/.config/visualizer/`, hot-reloaded |
@@ -50,16 +50,36 @@ editable in-app with a live preview.
 ## Customizability
 - Every view has its own settings (FFT size, smoothing, scales, ranges, ballistics, colors, …)
   that are editable in-app and saved to TOML.
-- Dockable layout, saved and restored.
-- **Presets** = layout + theme + view settings bundle; switch with a hotkey.
+- Module layout: drag modules by their grip to split, swap, span an edge or pop out; saved and restored.
+- **Presets** = layout + view settings (+ optional theme); keys 1–9 switch. Meant for quick
+  fallbacks, e.g. a "basic" preset for songs the musical analysis struggles with.
+- Every settings slider responds to the scroll wheel with its own step size.
 - No hidden constants: if a number affects the look or feel, it's a setting.
 
 ## Phases (difficulty 1–5)
-### Phase 0 — Skeleton
-- [ ] PipeWire node discovery + app/device picker, auto-reconnect when Spotify restarts (3)
-- [ ] RT callback → ring buffer → analysis thread (2)
-- [ ] wgpu + egui window, dock layout, theme loader with hot reload (2–3)
-- [ ] Waveform + peak meter as the first two views (1)
+### Phase 0 — Skeleton ✅
+- [x] PipeWire node discovery + app/device picker, auto-reconnect when Spotify restarts (3)
+- [x] Capture callback → ring buffer → analysis thread (2)
+- [x] wgpu + egui window, dock layout, theme loader with hot reload + inheritance (2–3)
+- [x] Waveform (wgpu shader) + peak/RMS meter as the first two views (1)
+
+Notes from Phase 0:
+- Per-app capture sees audio **after** the app's own volume slider. Keep Spotify at 100% and
+  use system volume, or levels and loudness readings will be scaled down.
+- The process callback runs on the PipeWire main-loop thread (not `RT_PROCESS`). That's simpler,
+  and latency is fine for visuals. Revisit for insert mode.
+- Views draw straight into egui's render pass. Phase 1's glow and phosphor effects need an
+  offscreen texture per view plus a composite pass (render in `prepare()`, blit in `paint()`).
+- Theme `background` = inside modules; `panel` = window around modules; `panel_alt` = top bar/menus.
+- Built-in themes are embedded in the binary; `~/.config/visualizer/themes/` holds only user
+  themes (+ read-only `reference/` copies), so built-in improvements are never shadowed.
+
+### v0.1 feedback round ✅
+- [x] Module layout replaces tabs (grip drag, drop zones, pop-out windows, Add view → place)
+- [x] Presets with 1–9 hotkeys
+- [x] Scroll-to-adjust on all sliders; scroll-for-gain + auto gain on the waveform
+- [x] Pixel-exact waveform bars (bar width / gap in px; old "bar gap" made bars vanish)
+- [x] Distinct top bar in dark themes; "Edit themes…" moved into the theme menu
 
 ### Phase 1 — Classic views
 - [ ] Spectrum: log/musical axis, multi-resolution, smoothing, peak hold (2→3)

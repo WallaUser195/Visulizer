@@ -1,0 +1,79 @@
+//! Persistent settings in ~/.config/visualizer/.
+//!
+//! `config.toml` holds human-editable app settings. `layout.json` holds the current module
+//! layout, including every view's settings (machine-written).
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::audio::SourceSel;
+use crate::layout::Layout;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub theme: String,
+    pub source: SourceSel,
+    /// The preset the current layout came from, if any.
+    pub preset: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { theme: crate::theme::ROOT_THEME.into(), source: SourceSel::default(), preset: None }
+    }
+}
+
+pub fn dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("visualizer")
+}
+
+pub fn themes_dir() -> PathBuf {
+    dir().join("themes")
+}
+
+pub fn presets_dir() -> PathBuf {
+    dir().join("presets")
+}
+
+pub fn load_config() -> Config {
+    let p = dir().join("config.toml");
+    match std::fs::read_to_string(&p) {
+        Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
+            log::warn!("{}: {e}; using defaults", p.display());
+            Config::default()
+        }),
+        Err(_) => Config::default(),
+    }
+}
+
+pub fn load_layout() -> Option<Layout> {
+    let p = dir().join("layout.json");
+    let s = std::fs::read_to_string(&p).ok()?;
+    serde_json::from_str(&s).map_err(|e| log::warn!("{}: {e}; using default layout", p.display())).ok()
+}
+
+pub fn layout_json(layout: &Layout) -> String {
+    serde_json::to_string_pretty(layout).unwrap_or_default()
+}
+
+/// Serialized forms, used to detect changes cheaply before writing.
+pub fn serialize(config: &Config, layout: &Layout) -> (String, String) {
+    (toml::to_string_pretty(config).unwrap_or_default(), layout_json(layout))
+}
+
+pub fn write(serialized: &(String, String)) {
+    let d = dir();
+    if let Err(e) = std::fs::create_dir_all(&d) {
+        log::warn!("cannot create {}: {e}", d.display());
+        return;
+    }
+    for (name, text) in [("config.toml", &serialized.0), ("layout.json", &serialized.1)] {
+        // Write-then-rename so a crash never leaves a half-written file.
+        let tmp = d.join(format!(".{name}.tmp"));
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, d.join(name))) {
+            log::warn!("saving {name}: {e}");
+        }
+    }
+}

@@ -1,0 +1,29 @@
+inherits = "midnight"
+name = "Synthwave"
+
+[colors]
+background = "#0d0618"
+panel      = "#150b26"
+panel_alt  = "#2a1648"
+text       = "#f2e7ff"
+text_dim   = "#8a6fb0"
+accent     = "#ff4fd8"
+grid       = "#ff4fd814"
+warn       = "#ffb347"
+clip       = "#ff3860"
+
+[waveform]
+gradient    = ["#00e5ff", "#7b5cff@0.4", "#ff4fd8@0.7", "#ffb347"]
+left        = "#00e5ffcc"
+right       = "#ff4fd8cc"
+rms_color   = "#ffffff"
+rms_mix     = 0.4
+center_line = "#ff4fd826"
+
+[meter]
+gradient  = ["#00e5ff", "#7b5cff@0.6", "#ff4fd8@0.85", "#ffb347"]
+track     = "#ffffff0a"
+peak_hold = "#ffe6ff"
+
+[fx]
+glow = 0.6

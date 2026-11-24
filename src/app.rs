@@ -1,0 +1,368 @@
+use std::collections::BTreeMap;
+
+use egui::{Color32, RichText, Stroke};
+
+use crate::analysis::Analysis;
+use crate::audio::{AudioHandle, NodeClass, NodeInfo, SourceSel, StreamStatus};
+use crate::config::{self, Config};
+use crate::layout::{Axis, Layout, LayoutUi, Module, Node};
+use crate::presets::{self, Preset, Presets};
+use crate::theme::ThemeManager;
+use crate::views::{KINDS, View, ViewCtx, waveform};
+
+pub struct VizApp {
+    config: Config,
+    layout: Layout,
+    layout_ui: LayoutUi,
+    themes: ThemeManager,
+    presets: Presets,
+    /// Serialized layout of the active preset when it was loaded or saved ("modified" marker).
+    preset_baseline: Option<String>,
+    preset_modified: bool,
+    new_preset_name: String,
+    preset_with_theme: bool,
+    audio: AudioHandle,
+    analysis: Analysis,
+    saved: (String, String),
+    last_save_check: f64,
+}
+
+fn default_layout() -> Layout {
+    Layout {
+        root: Some(Node::Split {
+            axis: Axis::Row,
+            frac: 0.84,
+            a: Box::new(Node::Leaf(Module { id: 1, view: View::Waveform(Default::default()) })),
+            b: Box::new(Node::Leaf(Module { id: 2, view: View::Meter(Default::default()) })),
+        }),
+        floating: vec![],
+    }
+}
+
+fn default_presets() -> Vec<(&'static str, Preset)> {
+    let mut minimal = waveform::Waveform::default();
+    minimal.layout = waveform::Layout::Mid;
+    vec![
+        ("Main", Preset { layout: default_layout(), theme: None }),
+        ("Minimal", Preset { layout: Layout::single(View::Waveform(minimal)), theme: None }),
+    ]
+}
+
+impl VizApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
+        let rs = cc.wgpu_render_state.as_ref().ok_or("the wgpu renderer is not available")?;
+        waveform::init_gpu(rs);
+
+        let config = config::load_config();
+        let themes = ThemeManager::new(config::themes_dir(), &config.theme);
+        themes.current.apply_to_egui(&cc.egui_ctx);
+        let presets = Presets::new(config::presets_dir(), default_presets);
+
+        let analysis = Analysis::start();
+        let ctx = cc.egui_ctx.clone();
+        let audio = AudioHandle::start(config.source.clone(), analysis.tx.clone(), move || ctx.request_repaint());
+
+        let mut config = config;
+        let layout = config::load_layout().unwrap_or_else(|| {
+            // First run (or unreadable layout): start on the "Main" preset.
+            if config.preset.is_none() && presets.names.iter().any(|n| n == "Main") {
+                config.preset = Some("Main".into());
+            }
+            default_layout()
+        });
+        let preset_baseline =
+            config.preset.as_deref().and_then(|n| presets.load(n).ok()).map(|p| config::layout_json(&p.layout));
+        let saved = config::serialize(&config, &layout);
+        let mut app = VizApp {
+            config,
+            layout,
+            layout_ui: LayoutUi::default(),
+            themes,
+            presets,
+            preset_baseline,
+            preset_modified: false,
+            new_preset_name: String::new(),
+            preset_with_theme: false,
+            audio,
+            analysis,
+            saved,
+            last_save_check: 0.0,
+        };
+        app.update_modified();
+        Ok(app)
+    }
+
+    fn update_modified(&mut self) {
+        self.preset_modified =
+            self.preset_baseline.as_ref().is_some_and(|b| *b != config::layout_json(&self.layout));
+    }
+
+    fn save_if_changed(&mut self) {
+        let now = config::serialize(&self.config, &self.layout);
+        if now != self.saved {
+            config::write(&now);
+            self.saved = now;
+        }
+        self.update_modified();
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, name: &str) {
+        if name != self.themes.current_name && self.themes.set(name).is_ok() {
+            self.themes.current.apply_to_egui(ctx);
+            self.config.theme = name.to_string();
+        }
+    }
+
+    fn apply_preset(&mut self, ctx: &egui::Context, name: &str) {
+        match self.presets.load(name) {
+            Ok(p) => {
+                self.layout_ui.interaction = Default::default();
+                self.preset_baseline = Some(config::layout_json(&p.layout));
+                self.layout = p.layout;
+                if let Some(t) = p.theme {
+                    self.set_theme(ctx, &t);
+                }
+                self.config.preset = Some(name.to_string());
+                self.preset_modified = false;
+            }
+            Err(e) => log::warn!("preset {name}: {e:#}"),
+        }
+    }
+
+    fn save_preset(&mut self, name: &str) {
+        let name = name.trim().to_string();
+        let theme = self.preset_with_theme.then(|| self.themes.current_name.clone());
+        let preset = Preset { layout: self.layout.clone(), theme };
+        match self.presets.save(&name, &preset) {
+            Ok(()) => {
+                self.preset_baseline = Some(config::layout_json(&self.layout));
+                self.config.preset = Some(name);
+                self.preset_modified = false;
+            }
+            Err(e) => log::warn!("saving preset: {e:#}"),
+        }
+    }
+
+    fn source_label(&self, nodes: &BTreeMap<u32, NodeInfo>) -> String {
+        match &self.config.source {
+            SourceSel::DefaultOutput => "Default output".into(),
+            SourceSel::App { name } => {
+                nodes.values().find(|n| n.matches_app(name)).map(|n| n.label()).unwrap_or_else(|| name.clone())
+            }
+            SourceSel::Device { name } => {
+                nodes.values().find(|n| &n.node_name == name).map(|n| n.label()).unwrap_or_else(|| name.clone())
+            }
+        }
+    }
+
+    fn source_picker(&mut self, ui: &mut egui::Ui) {
+        let (nodes, status, rate) = {
+            let s = self.audio.shared.lock();
+            (s.nodes.clone(), s.status.clone(), s.rate)
+        };
+        let colors = self.themes.current.colors.clone();
+        let mut sel = self.config.source.clone();
+        egui::ComboBox::from_id_salt("source").width(200.0).selected_text(self.source_label(&nodes)).show_ui(ui, |ui| {
+            ui.selectable_value(&mut sel, SourceSel::DefaultOutput, "Default output");
+            let mut apps: Vec<String> = nodes
+                .values()
+                .filter(|n| n.class == NodeClass::AppOutput)
+                .filter_map(|n| n.app_name.clone().or_else(|| n.binary.clone()))
+                .collect();
+            if let SourceSel::App { name } = &self.config.source {
+                apps.push(name.clone()); // keep the selection visible even when it isn't running
+            }
+            apps.sort_by_key(|a| a.to_lowercase());
+            apps.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            ui.separator();
+            ui.label(RichText::new("Applications").small().color(colors.text_dim.c32()));
+            for a in apps {
+                let running = nodes.values().any(|n| n.matches_app(&a));
+                let text = if running { RichText::new(&a) } else { RichText::new(format!("{a} (not running)")).italics() };
+                ui.selectable_value(&mut sel, SourceSel::App { name: a.clone() }, text);
+            }
+            for (title, class) in [("Output devices", NodeClass::Sink), ("Input devices", NodeClass::Source)] {
+                ui.separator();
+                ui.label(RichText::new(title).small().color(colors.text_dim.c32()));
+                for n in nodes.values().filter(|n| n.class == class) {
+                    ui.selectable_value(&mut sel, SourceSel::Device { name: n.node_name.clone() }, n.label());
+                }
+            }
+        });
+        if sel != self.config.source {
+            self.audio.select(sel.clone());
+            self.config.source = sel;
+        }
+
+        let (dot, text): (Color32, String) = match &status {
+            StreamStatus::Starting => (colors.text_dim.c32(), "Starting…".into()),
+            StreamStatus::Waiting(n) => (colors.warn.c32(), format!("Waiting for {n}…")),
+            StreamStatus::Connecting(_) => (colors.text_dim.c32(), "Connecting…".into()),
+            StreamStatus::Streaming(_) => (colors.accent.c32(), format!("{:.1} kHz", rate as f32 / 1000.0)),
+            StreamStatus::Paused(_) => (colors.text_dim.c32(), "Idle".into()),
+            StreamStatus::Error(e) => (colors.clip.c32(), e.clone()),
+        };
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
+        ui.label(RichText::new(text).color(colors.text_dim.c32()));
+    }
+
+    fn preset_picker(&mut self, ui: &mut egui::Ui) {
+        let label = match &self.config.preset {
+            Some(p) if self.preset_modified => format!("{p} •"),
+            Some(p) => p.clone(),
+            None => "No preset".into(),
+        };
+        let mut load: Option<String> = None;
+        let mut save_as: Option<String> = None;
+        let mut delete = false;
+        let resp = egui::ComboBox::from_id_salt("preset").width(140.0).selected_text(label).show_ui(ui, |ui| {
+            ui.set_min_width(240.0);
+            for (i, n) in self.presets.names.iter().enumerate() {
+                let key = if i < 9 { format!("{}   ", i + 1) } else { "     ".into() };
+                let active = self.config.preset.as_deref() == Some(n);
+                if ui.selectable_label(active, format!("{key}{n}")).clicked() {
+                    load = Some(n.clone());
+                }
+            }
+            ui.separator();
+            if let Some(active) = self.config.preset.clone() {
+                ui.add_enabled_ui(self.preset_modified, |ui| {
+                    if ui.button(format!("Save changes to \"{active}\"")).clicked() {
+                        save_as = Some(active.clone());
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_preset_name).hint_text("New preset name").desired_width(150.0));
+                let ok = presets::valid_name(&self.new_preset_name);
+                if ui.add_enabled(ok, egui::Button::new("Save as new")).clicked() {
+                    save_as = Some(self.new_preset_name.clone());
+                    self.new_preset_name.clear();
+                }
+            });
+            ui.checkbox(&mut self.preset_with_theme, "Also remember the current theme");
+            if let Some(active) = &self.config.preset {
+                ui.separator();
+                if ui.button(format!("Delete \"{active}\"")).clicked() {
+                    delete = true;
+                }
+            }
+        });
+        resp.response.on_hover_text("Presets: keys 1–9 switch between them");
+        if let Some(n) = load {
+            self.apply_preset(ui.ctx(), &n);
+        }
+        if let Some(n) = save_as {
+            self.save_preset(&n);
+        }
+        if delete && let Some(active) = self.config.preset.take() {
+            self.presets.delete(&active);
+            self.preset_baseline = None;
+            self.preset_modified = false;
+        }
+    }
+
+    fn theme_picker(&mut self, ui: &mut egui::Ui) {
+        let colors = self.themes.current.colors.clone();
+        let mut pick: Option<String> = None;
+        egui::ComboBox::from_id_salt("theme").selected_text(&self.themes.current.name).show_ui(ui, |ui| {
+            for n in &self.themes.available {
+                if ui.selectable_label(*n == self.themes.current_name, n).clicked() {
+                    pick = Some(n.clone());
+                }
+            }
+            ui.separator();
+            if ui.button("Edit themes…").on_hover_text("Open the themes folder. Saved changes apply instantly.").clicked() {
+                let _ = std::process::Command::new("xdg-open").arg(self.themes.dir()).spawn();
+            }
+        });
+        if let Some(n) = pick {
+            self.set_theme(ui.ctx(), &n);
+        }
+        if let Some(err) = &self.themes.error {
+            ui.label(RichText::new("⚠ theme error").color(colors.warn.c32())).on_hover_text(err);
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            self.source_picker(ui);
+            ui.separator();
+            self.preset_picker(ui);
+            self.theme_picker(ui);
+            ui.separator();
+            ui.menu_button("Add view", |ui| {
+                for (name, make) in KINDS {
+                    if ui.button(*name).clicked() {
+                        if self.layout.root.is_none() {
+                            let id = self.layout.next_id();
+                            self.layout.root = Some(Node::Leaf(Module { id, view: make() }));
+                        } else {
+                            self.layout_ui.interaction = crate::layout::Interaction::Placing(make());
+                        }
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Reset layout").clicked() {
+                    self.layout = default_layout();
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn hotkeys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() || self.layout_ui.is_busy() {
+            return;
+        }
+        use egui::Key::*;
+        let keys = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9];
+        let hit = ctx.input(|i| keys.iter().position(|k| i.key_pressed(*k)));
+        if let Some(i) = hit
+            && let Some(name) = self.presets.names.get(i).cloned()
+        {
+            self.apply_preset(ctx, &name);
+        }
+    }
+}
+
+impl eframe::App for VizApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.themes.poll() {
+            self.themes.current.apply_to_egui(&ctx);
+        }
+        self.hotkeys(&ctx);
+
+        let c = self.themes.current.colors.clone();
+        let bar = egui::Panel::top("top_bar")
+            .frame(egui::Frame::new().fill(c.panel_alt.c32()).inner_margin(egui::Margin::symmetric(8, 6)))
+            .show(ui, |ui| self.top_bar(ui));
+        let r = bar.response.rect;
+        ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, c.grid.c32()));
+
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(c.panel.c32())).show(ui, |ui| {
+            let cx = ViewCtx { theme: &self.themes.current, analysis: &self.analysis.shared };
+            self.layout_ui.show(&mut self.layout, ui, &cx);
+        });
+
+        // Visualizer: always animate.
+        ctx.request_repaint();
+
+        let now = ctx.input(|i| i.time);
+        if now - self.last_save_check > 1.0 {
+            self.last_save_check = now;
+            self.save_if_changed();
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.save_if_changed();
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.themes.current.colors.background.c32().to_normalized_gamma_f32()
+    }
+}

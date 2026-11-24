@@ -1,0 +1,34 @@
+inherits = "midnight"
+name = "Paper"
+dark = false
+
+notes = [
+  "#c0392b", "#d35400", "#b7791f", "#8e8a1f", "#4a6b3a", "#16a085",
+  "#2980b9", "#2c5f8a", "#34495e", "#6c3483", "#8e44ad", "#a93259",
+]
+
+[colors]
+background = "#f4f1ea"
+panel      = "#ebe6dc"
+panel_alt  = "#e0dacd"
+text       = "#2b2a28"
+text_dim   = "#857f72"
+accent     = "#c0392b"
+grid       = "#0000001a"
+warn       = "#b7791f"
+clip       = "#c0392b"
+
+[waveform]
+gradient    = ["#2b2a28", "#4a4640@0.6", "#c0392b"]
+left        = "#2b2a28cc"
+right       = "#c0392bcc"
+rms_color   = "#f4f1ea"
+rms_mix     = 0.3
+center_line = "#0000001f"
+
+[meter]
+gradient  = ["#4a6b3a", "#4a6b3a@0.7", "#b7791f@0.88", "#c0392b"]
+track     = "#0000000d"
+peak_hold = "#2b2a28"
+peak_alpha = 0.35
+
