@@ -52,7 +52,7 @@ impl Drums {
             a.deep.drums.kick_strictness = self.kick_strictness;
             // Deep mode: hits from the separated drum stem (no bass or vocals to confuse them).
             let now_frame = a.now_frame();
-            let from_stems = a.delay_frames > 0 && a.deep.covers(now_frame) && a.deep.drums.hops > 0;
+            let from_stems = a.deep_at(now_frame) && a.deep.drums.hops > 0;
             let m = if from_stems { &a.deep.drums } else { &a.music };
             let n = (self.history_secs * m.hop_rate) as usize;
             let now = m.now_hops(now_frame);

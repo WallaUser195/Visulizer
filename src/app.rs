@@ -6,6 +6,7 @@ use crate::analysis::Analysis;
 use crate::audio::{AudioHandle, NodeClass, NodeInfo, SourceSel, StreamStatus};
 use crate::config::{self, Config};
 use crate::layout::{Axis, Layout, LayoutUi, Module, Node};
+use crate::modes::Screen;
 use crate::presets::{self, Preset, Presets};
 use crate::theme::ThemeManager;
 use crate::views::{KINDS, View, ViewCtx, waveform};
@@ -33,6 +34,15 @@ pub struct VizApp {
     analysis: Analysis,
     saved: (String, String),
     last_save_check: f64,
+    screen: Screen,
+    /// File mode: the file being opened / analyzed.
+    file_job: Option<crate::filemode::Job>,
+    /// File mode: the file being played.
+    file_play: Option<crate::audio::FilePlay>,
+    /// File dialog waiting for an answer.
+    file_picker: Option<crossbeam_channel::Receiver<Option<std::path::PathBuf>>>,
+    /// File mode switched presets; the one to go back to.
+    file_prev_preset: Option<Option<String>>,
 }
 
 /// Which MPRIS player to follow for a source: the app itself, or Spotify otherwise.
@@ -190,7 +200,11 @@ impl VizApp {
         let nowplaying = {
             let shared = analysis.shared.clone();
             crate::nowplaying::Watcher::start(mpris_hint(&config.source), move |t| {
-                shared.lock().track_change = Some(t.clone());
+                let mut s = shared.lock();
+                // File mode plays its own song; Spotify's changes don't apply.
+                if s.deep.file.is_none() {
+                    s.track_change = Some(t.clone());
+                }
             })
         };
 
@@ -223,10 +237,23 @@ impl VizApp {
             analysis,
             saved,
             last_save_check: 0.0,
+            screen: Screen::Launcher,
+            file_job: None,
+            file_play: None,
+            file_picker: None,
+            file_prev_preset: None,
         };
         app.update_modified();
+        // For testing without clicking: VISUALIZER_FILE opens a file, VISUALIZER_MODE=live skips
+        // the start screen.
+        if let Some(path) = std::env::var_os("VISUALIZER_FILE") {
+            app.open_file(&cc.egui_ctx, path.into());
+        } else if std::env::var("VISUALIZER_MODE").as_deref() == Ok("live") {
+            app.screen = Screen::Live;
+        }
         // For testing without clicking: start in Deep mode.
         if std::env::var_os("VISUALIZER_DEEP").is_some() {
+            app.screen = Screen::Live;
             app.set_deep(&cc.egui_ctx, true);
             // For testing: hear one stem (vocals / drums / bass / other).
             use crate::views::AudioSource as A;
@@ -240,6 +267,134 @@ impl VizApp {
             app.analysis.shared.lock().hear = hear.stem();
         }
         Ok(app)
+    }
+
+    // ---- Modes ----
+
+    fn launch(&mut self, ctx: &egui::Context, action: crate::modes::LaunchAction) {
+        use crate::modes::LaunchAction;
+        match action {
+            LaunchAction::Live => self.screen = Screen::Live,
+            LaunchAction::Deep => {
+                self.screen = Screen::Live;
+                // Deep mode needs an app source; Spotify is what it's for.
+                if !matches!(self.config.source, SourceSel::App { .. }) {
+                    let sel = SourceSel::App { name: "spotify".into() };
+                    self.audio.select(sel.clone());
+                    *self.nowplaying.hint.lock() = mpris_hint(&sel);
+                    self.config.source = sel;
+                }
+                self.set_deep(ctx, true);
+            }
+            LaunchAction::File(Some(path)) => self.open_file(ctx, path),
+            LaunchAction::File(None) => self.ask_for_file(ctx),
+        }
+    }
+
+    fn go_to_launcher(&mut self, ctx: &egui::Context) {
+        self.set_deep(ctx, false);
+        self.leave_file(ctx);
+        self.screen = Screen::Launcher;
+    }
+
+    fn ask_for_file(&mut self, ctx: &egui::Context) {
+        if self.file_picker.is_some() {
+            return;
+        }
+        let start = self.config.recent_files.first().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        let c = ctx.clone();
+        self.file_picker = Some(crate::filemode::pick_file(start, move || c.request_repaint()));
+    }
+
+    fn open_file(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        self.set_deep(ctx, false);
+        self.screen = Screen::File;
+        self.config.recent_files.retain(|p| *p != path);
+        self.config.recent_files.insert(0, path.clone());
+        self.config.recent_files.truncate(10);
+        let c = ctx.clone();
+        // Replaces (and cancels) any file still being analyzed.
+        self.file_job = Some(crate::filemode::Job::start(path, self.config.deep_model.clone(), move || c.request_repaint()));
+    }
+
+    /// Stop playing / analyzing a file and go back to capturing.
+    fn leave_file(&mut self, ctx: &egui::Context) {
+        self.file_job = None;
+        if self.file_play.take().is_some() {
+            self.audio.set_file(None);
+            self.analysis.shared.lock().hear = None;
+        }
+        if let Some(prev) = self.file_prev_preset.take()
+            && let Some(p) = prev
+        {
+            self.apply_preset(ctx, &p);
+        }
+    }
+
+    /// File dialog answers and finished analyses.
+    fn poll_file(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.file_picker
+            && let Ok(answer) = rx.try_recv()
+        {
+            self.file_picker = None;
+            if let Some(path) = answer {
+                self.open_file(ctx, path);
+            }
+        }
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if let Some(path) = dropped.into_iter().next() {
+            self.open_file(ctx, path);
+        }
+        let done = match self.file_job.as_ref().map(|j| j.state.lock().clone()) {
+            Some(crate::filemode::JobState::Done(track)) => Some(track),
+            _ => None,
+        };
+        if let Some(track) = done {
+            self.file_job = None;
+            let ctl = std::sync::Arc::new(crate::audio::PlayerCtl::default());
+            ctl.playing.store(true, std::sync::atomic::Ordering::Release);
+            // For testing: start part-way in (VISUALIZER_SEEK=<seconds>), like a seek.
+            if let Some(secs) = std::env::var("VISUALIZER_SEEK").ok().and_then(|v| v.parse::<f64>().ok()) {
+                ctl.pos.store((secs * crate::filemode::RATE as f64) as u64, std::sync::atomic::Ordering::Release);
+            }
+            let play = crate::audio::FilePlay { track, ctl };
+            self.analysis.shared.lock().hear = None;
+            self.audio.set_file(Some(play.clone()));
+            self.file_play = Some(play);
+            // Same layout as Deep mode (Settings → Deep mode → On Deep).
+            let target = self.config.deep_preset.clone();
+            if self.file_prev_preset.is_none() && !target.is_empty() && self.presets.names.iter().any(|n| *n == target) {
+                self.file_prev_preset = Some(self.config.preset.clone());
+                self.apply_preset(ctx, &target);
+            }
+        }
+    }
+
+    fn file_hotkeys(&mut self, ctx: &egui::Context) {
+        let Some(play) = self.file_play.clone() else { return };
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (space, left, right) = ctx.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
+        if space {
+            self.toggle_play();
+        }
+        if left || right {
+            let pos = play.ctl.pos.load(std::sync::atomic::Ordering::Acquire) as i64;
+            let step = 5 * crate::filemode::RATE as i64 * if left { -1 } else { 1 };
+            self.audio.seek((pos + step).clamp(0, play.track.len() as i64) as u64);
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        let Some(play) = &self.file_play else { return };
+        use std::sync::atomic::Ordering;
+        let on = !play.ctl.playing.load(Ordering::Acquire);
+        // At the end: play again from the start.
+        if on && play.ctl.pos.load(Ordering::Acquire) >= play.track.len() {
+            self.audio.seek(0);
+        }
+        play.ctl.playing.store(on, Ordering::Release);
     }
 
     fn update_modified(&mut self) {
@@ -511,9 +666,19 @@ impl VizApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            self.source_picker(ui);
+            if ui.button("Modes").on_hover_text("Back to the start screen: Live, Deep or File").clicked() {
+                let ctx = ui.ctx().clone();
+                self.go_to_launcher(&ctx);
+                return;
+            }
             ui.separator();
-            self.deep_toggle(ui);
+            if self.screen == Screen::File {
+                self.file_header(ui);
+            } else {
+                self.source_picker(ui);
+                ui.separator();
+                self.deep_toggle(ui);
+            }
             ui.separator();
             self.preset_picker(ui);
             self.theme_picker(ui);
@@ -538,6 +703,35 @@ impl VizApp {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.settings_menu(ui));
         });
+    }
+
+    /// File mode's top bar: the song and a button to open another.
+    fn file_header(&mut self, ui: &mut egui::Ui) {
+        let colors = self.themes.current.colors.clone();
+        if ui.button("Open…").on_hover_text("Open another audio file (or drop one on the window)").clicked() {
+            let ctx = ui.ctx().clone();
+            self.ask_for_file(&ctx);
+        }
+        let (title, full) = match (&self.file_play, &self.file_job) {
+            (_, Some(job)) => {
+                let name = job.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                (name.clone(), job.path.display().to_string())
+            }
+            (Some(p), None) => {
+                let t = &p.track;
+                let s = match &t.artist {
+                    Some(a) => format!("{} · {a}", t.title),
+                    None => t.title.clone(),
+                };
+                (s, t.path.display().to_string())
+            }
+            _ => (String::new(), String::new()),
+        };
+        let mut shown = title.clone();
+        if shown.chars().count() > 56 {
+            shown = shown.chars().take(55).collect::<String>() + "…";
+        }
+        ui.label(RichText::new(shown).color(colors.text.c32())).on_hover_text(full);
     }
 
     fn set_deep(&mut self, ctx: &egui::Context, on: bool) {
@@ -627,6 +821,14 @@ impl VizApp {
         }
     }
 
+    fn periodic_save(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if now - self.last_save_check > 1.0 {
+            self.last_save_check = now;
+            self.save_if_changed();
+        }
+    }
+
     fn hotkeys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() || self.layout_ui.is_busy() {
             return;
@@ -649,22 +851,89 @@ impl eframe::App for VizApp {
             self.themes.current.apply_to_egui(&ctx);
         }
         self.hotkeys(&ctx);
+        self.poll_file(&ctx);
+        self.file_hotkeys(&ctx);
 
         let c = self.themes.current.colors.clone();
+        if self.screen == Screen::Launcher {
+            let mut action = None;
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(c.panel.c32())).show(ui, |ui| {
+                action = crate::modes::launcher(ui, &self.themes.current, &self.config.recent_files);
+            });
+            if let Some(a) = action {
+                self.launch(&ctx, a);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            self.periodic_save(&ctx);
+            return;
+        }
         let bar = egui::Panel::top("top_bar")
             .frame(egui::Frame::new().fill(c.panel_alt.c32()).inner_margin(egui::Margin::symmetric(8, 6)))
             .show(ui, |ui| self.top_bar(ui));
         let r = bar.response.rect;
         ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, c.grid.c32()));
 
+        if self.screen == Screen::File {
+            // Analyzing (or failed): a progress card instead of the views.
+            let job = self.file_job.as_ref().map(|j| (j.path.clone(), j.state.lock().clone()));
+            let no_file = job.is_none() && self.file_play.is_none();
+            if job.is_some() || no_file {
+                use crate::filemode::JobState;
+                let mut action = None;
+                egui::CentralPanel::default().frame(egui::Frame::NONE.fill(c.panel.c32())).show(ui, |ui| {
+                    let theme = &self.themes.current;
+                    action = match &job {
+                        Some((path, state)) => {
+                            let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                            match state {
+                                JobState::Working { text, fraction } => crate::modes::progress(ui, theme, &name, text, *fraction, None),
+                                JobState::Failed(e) => crate::modes::progress(ui, theme, &name, "", 0.0, Some(e)),
+                                JobState::Done(_) => None,
+                            }
+                        }
+                        None => crate::modes::progress(ui, theme, "No file open", "", 0.0, Some("Open an audio file, or drop one on the window.")),
+                    };
+                });
+                use crate::modes::ProgressAction;
+                match action {
+                    Some(ProgressAction::Cancel) | Some(ProgressAction::Back) => {
+                        self.file_job = None;
+                        if self.file_play.is_none() {
+                            self.go_to_launcher(&ctx);
+                        }
+                    }
+                    Some(ProgressAction::OpenOther) => self.ask_for_file(&ctx),
+                    None => {}
+                }
+                self.periodic_save(&ctx);
+                return;
+            }
+            if let Some(play) = self.file_play.clone() {
+                use std::sync::atomic::Ordering;
+                let mut action = None;
+                egui::Panel::bottom("transport")
+                    .frame(egui::Frame::new().fill(c.panel_alt.c32()).inner_margin(egui::Margin::symmetric(8, 4)))
+                    .show(ui, |ui| {
+                        let (pos, playing) = (play.ctl.pos.load(Ordering::Acquire), play.ctl.playing.load(Ordering::Acquire));
+                        action = crate::modes::transport(ui, &self.themes.current, &play.track, pos, playing);
+                    });
+                match action {
+                    Some(crate::modes::TransportAction::Toggle) => self.toggle_play(),
+                    Some(crate::modes::TransportAction::Seek(f)) => self.audio.seek(f),
+                    None => {}
+                }
+            }
+        }
+
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(c.panel.c32())).show(ui, |ui| {
-            let deep_on = self.deep.is_some();
+            // File mode has every model result too, so Deep-only views work there.
+            let deep_on = self.deep.is_some() || self.file_play.is_some();
             crate::views::set_deep_on(ui.ctx(), deep_on);
             let auto_gain_db = {
                 let mut a = self.analysis.shared.lock();
                 a.auto_gain_cfg = self.config.auto_gain.clone();
                 // Live note and melody detection only feeds views that need Deep mode now.
-                a.music.notes_enabled = deep_on;
+                a.music.notes_enabled = self.deep.is_some();
                 a.auto_gain_db
             };
             let cx = ViewCtx { theme: &self.themes.current, analysis: &self.analysis.shared, auto_gain_db };
@@ -680,12 +949,7 @@ impl eframe::App for VizApp {
 
         // Visualizer: always animate.
         ctx.request_repaint();
-
-        let now = ctx.input(|i| i.time);
-        if now - self.last_save_check > 1.0 {
-            self.last_save_check = now;
-            self.save_if_changed();
-        }
+        self.periodic_save(&ctx);
     }
 
     fn on_exit(&mut self) {

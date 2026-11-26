@@ -197,7 +197,7 @@ impl Piano {
             // Deep mode: notes from the note model, per stem, plus vocals cut from the vocal
             // pitch tracker. Each layer can be switched off.
             let now_frame = a.now_frame();
-            let deep = a.delay_frames > 0 && a.deep.covers(now_frame);
+            let deep = a.deep_at(now_frame);
             let source: Vec<crate::music::NoteEvent> = if deep {
                 let base = m.base_frame;
                 let to_hop = |f: u64| f.saturating_sub(base) / crate::music::HOP as u64;

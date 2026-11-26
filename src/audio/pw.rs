@@ -16,6 +16,7 @@ use pw::spa::pod::Pod;
 use pw::types::ObjectType;
 
 use super::deep::{self, Deep};
+use super::player::{self, FilePlay, Player};
 use super::{AudioShared, Command, NodeClass, NodeInfo, SourceSel, StreamStatus};
 use crate::analysis::AnalysisMsg;
 
@@ -67,6 +68,9 @@ struct State {
     deep_delay: Option<f32>,
     /// Stem to hear instead of the mix (Deep mode debug listening).
     monitor: Option<usize>,
+    /// File mode: the file being played (capture is off meanwhile).
+    file: Option<FilePlay>,
+    player: Option<Player>,
     analysis: Arc<Mutex<crate::analysis::AnalysisShared>>,
 }
 
@@ -97,6 +101,8 @@ pub(super) fn run(
         deep: None,
         deep_delay: None,
         monitor: None,
+        file: None,
+        player: None,
         analysis,
     }));
     state.borrow_mut().reconcile();
@@ -168,12 +174,18 @@ pub(super) fn run(
                 if let Some(d) = s.deep.as_mut() {
                     d.set_monitor(stem);
                 }
+                if let Some(f) = &s.file {
+                    f.ctl.monitor.store(stem.unwrap_or(usize::MAX), Ordering::Relaxed);
+                }
             }
+            Command::File(play) => state.borrow_mut().set_file(play),
+            Command::Seek(frame) => state.borrow_mut().seek(frame),
             Command::Quit => ml.quit(),
         }
     });
 
     mainloop.run();
+    state.borrow_mut().stop_player();
     state.borrow_mut().stop_router();
     state.borrow_mut().disconnect();
     Ok(())
@@ -209,7 +221,7 @@ fn parse_node(id: u32, props: &spa::utils::dict::DictRef) -> Option<NodeInfo> {
         _ => return None,
     };
     let node_name = props.get("node.name").unwrap_or_default().to_string();
-    if [OUR_NODE_NAME, deep::SINK_NAME, deep::OUT_NAME].contains(&node_name.as_str()) {
+    if [OUR_NODE_NAME, deep::SINK_NAME, deep::OUT_NAME, player::NODE_NAME].contains(&node_name.as_str()) {
         return None;
     }
     Some(NodeInfo {
@@ -398,7 +410,49 @@ impl State {
         (self.repaint)();
     }
 
+    fn set_file(&mut self, play: Option<FilePlay>) {
+        self.stop_player();
+        let leaving = play.is_none() && self.file.is_some();
+        self.file = play;
+        if leaving && self.deep.is_some() {
+            // The router's stream no longer feeds the analysis; start it afresh.
+            self.stop_router();
+        }
+        self.reconcile();
+    }
+
+    fn seek(&mut self, frame: u64) {
+        let Some(f) = &self.file else { return };
+        f.ctl.pos.store(frame.min(f.track.len()), Ordering::Release);
+        self.stop_player();
+        self.reconcile();
+    }
+
+    fn stop_player(&mut self) {
+        if let Some(p) = self.player.take() {
+            p.stop();
+        }
+    }
+
     fn reconcile(&mut self) {
+        // File mode: play the file; no capture. (A pass-through router for an app excluded in
+        // Easy Effects keeps running so the app still reaches Easy Effects.)
+        if let Some(play) = self.file.clone() {
+            self.disconnect();
+            if self.player.is_none() {
+                match player::start(&self.core, play.clone(), &self.analysis_tx) {
+                    Ok(p) => self.player = Some(p),
+                    Err(e) => {
+                        self.set_status(StreamStatus::Error(format!("{e:#}")));
+                        return;
+                    }
+                }
+            }
+            let mut s = self.shared.lock();
+            (s.rate, s.channels) = (deep::RATE, 2);
+            s.status = StreamStatus::Streaming(play.track.title.clone());
+            return;
+        }
         let want = self.want_router();
         if want && self.deep.is_none() {
             self.start_router();
@@ -469,7 +523,7 @@ impl State {
         let stream = pw::stream::StreamRc::new(self.core.clone(), "visualizer-capture", props)?;
         let (producer, consumer) = rtrb::RingBuffer::<f32>::new(RING_SAMPLES);
         let rate = Arc::new(AtomicU32::new(0));
-        let _ = self.analysis_tx.send(AnalysisMsg::NewStream { consumer, rate: rate.clone(), base: Default::default() });
+        let _ = self.analysis_tx.send(AnalysisMsg::NewStream { consumer, rate: rate.clone(), base: Default::default(), file: None });
 
         let data = StreamData { producer, channels: 2, rate, shared: self.shared.clone(), label: target.label.clone() };
         let listener = stream

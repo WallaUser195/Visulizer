@@ -133,7 +133,7 @@ impl Deep {
     }
 }
 
-fn format_pod() -> Result<Vec<u8>> {
+pub(super) fn format_pod() -> Result<Vec<u8>> {
     let mut info = spa::param::audio::AudioInfoRaw::new();
     info.set_format(spa::param::audio::AudioFormat::F32LE);
     info.set_rate(RATE);
@@ -181,7 +181,7 @@ pub fn start(
     };
     let sink = pw::stream::StreamRc::new(core.clone(), SINK_NAME, sink_props)?;
     let (producer, consumer) = rtrb::RingBuffer::<f32>::new(RING_SAMPLES);
-    let _ = analysis_tx.send(AnalysisMsg::NewStream { consumer, rate: Arc::new(AtomicU32::new(RATE)), base: base.clone() });
+    let _ = analysis_tx.send(AnalysisMsg::NewStream { consumer, rate: Arc::new(AtomicU32::new(RATE)), base: base.clone(), file: None });
     let sink_listener = sink
         .add_local_listener_with_user_data(SinkData { line: line.clone(), producer })
         .process(|stream, d| {

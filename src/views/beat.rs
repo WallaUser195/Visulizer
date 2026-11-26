@@ -83,7 +83,7 @@ impl Beat {
             let now_frame = a.now_frame();
             let mut bar_len = None;
             let dt = &a.deep.tempo;
-            if a.delay_frames > 0 && a.deep.covers(now_frame) && dt.locked {
+            if a.deep_at(now_frame) && dt.locked {
                 // Beat grid from the committed tempo, anchored on the latest heard downbeat (or
                 // beat): steady even when the model's own beats waver.
                 let to_hop = |f: f64| (f - m.base_frame as f64) / crate::music::HOP as f64;

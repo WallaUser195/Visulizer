@@ -6,11 +6,32 @@ Real-time audio visualizer for this machine (PipeWire, Rust, wgpu). See [PLAN.md
 cargo run --release
 ```
 
+## Modes
+
+The app opens on a start screen; **Modes** (top bar, left) comes back to it.
+
+- **Live**: visualize whatever is playing (pick the app or device in the top bar).
+- **Deep**: Spotify through a few seconds of delay so trained models can look ahead (below).
+- **File**: open an audio file (mp3, flac, wav, ogg, m4a, …; or drop one on the window). The whole
+  song is analyzed first at the highest quality (stems with two Demucs passes, CREPE pitch,
+  note model, beats; a few seconds per minute of music on the RTX 4060), then it plays in the
+  app with every Deep view working, no delay. Results are cached per file in
+  `~/.cache/visualizer/files/` (about 1.2 MB per second of audio; delete folders there to free
+  space), so a file opens instantly the second time. Uses the stem model from Settings → Deep
+  mode and switches to the same preset as Deep mode.
+
+| File mode | Action |
+|---|---|
+| **Space** / play button | Play / pause (at the end: play from the start) |
+| **← / →** | Back / forward 5 s |
+| Song overview (bottom) | Click or drag to seek |
+| **Open…** (top bar) | Open another file (recent files are on the start screen) |
+
 ## Controls
 
 | Where | Action |
 |---|---|
-| Top bar | Pick the source (app, output, input), preset, theme; **Add view** places a new module; **Settings** (right) holds global auto gain |
+| Top bar | **Modes** (start screen); pick the source (app, output, input), preset, theme; **Add view** places a new module; **Settings** (right) holds global auto gain |
 | Module grip (⠿, top-left) | **Drag** to move: drop on a module's edge to split beside it, its center to swap, a window edge to span that side, or **Pop out** for its own window. **Click** for the module menu (settings, duplicate, pop out / dock back, remove) |
 | Grip in a popped-out window | **Drag** it (or menu → **Dock back…**), then click where it should go in the main window |
 | Right-click a module | Its settings (choices open as side submenus) |

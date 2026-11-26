@@ -5,7 +5,10 @@
 //! consumer is handed over with [`crate::analysis::AnalysisMsg::NewStream`].
 
 mod deep;
+mod player;
 mod pw;
+
+pub use player::{FilePlay, PlayerCtl};
 
 /// Sample rate of Deep mode's routing (and so of everything analyzed while it's on).
 pub const DEEP_RATE: u32 = deep::RATE;
@@ -106,8 +109,12 @@ pub enum Command {
     Select(SourceSel),
     /// Deep mode on (with this delay in seconds) or off.
     Deep(Option<f32>),
-    /// Hear one stem instead of the mix (Deep mode), or the mix again.
+    /// Hear one stem instead of the mix (Deep or file mode), or the mix again.
     Monitor(Option<usize>),
+    /// File mode: play this file instead of capturing (None = back to capturing).
+    File(Option<FilePlay>),
+    /// File mode: continue playback from this file frame.
+    Seek(u64),
     Quit,
 }
 
@@ -151,6 +158,14 @@ impl AudioHandle {
 
     pub fn set_monitor(&self, stem: Option<usize>) {
         let _ = self.tx.send(Command::Monitor(stem));
+    }
+
+    pub fn set_file(&self, play: Option<FilePlay>) {
+        let _ = self.tx.send(Command::File(play));
+    }
+
+    pub fn seek(&self, frame: u64) {
+        let _ = self.tx.send(Command::Seek(frame));
     }
 }
 

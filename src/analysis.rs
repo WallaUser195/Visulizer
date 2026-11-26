@@ -190,6 +190,11 @@ impl AnalysisShared {
         }
     }
 
+    /// Whether Deep mode's (or file mode's) model results cover frame `f`.
+    pub fn deep_at(&self, f: u64) -> bool {
+        (self.delay_frames > 0 || self.deep.file.is_some()) && self.deep.covers(f)
+    }
+
     /// The frame being heard right now (newest frame, minus Deep mode's delay).
     pub fn now_frame(&self) -> u64 {
         self.frames.saturating_sub(self.delay_frames)
@@ -290,6 +295,13 @@ impl AnalysisShared {
         self.loudness = Loudness::default();
     }
 
+    /// File mode: empty history that continues at file frame `frame` (a multiple of BLOCK).
+    fn reset_at(&mut self, rate: u32, frame: u64) {
+        self.reset(rate);
+        self.frames = frame;
+        self.total = frame / BLOCK as u64;
+    }
+
     fn push_block(&mut self, b: Block) {
         let len = self.ring.len() as u64;
         self.ring[(self.total % len) as usize] = b;
@@ -308,9 +320,19 @@ impl AnalysisShared {
 pub enum AnalysisMsg {
     /// A new capture stream. `base` is set to the analysis frame index of the stream's first
     /// frame once it arrives (lets Deep mode line its delay line up with analysis results).
-    NewStream { consumer: rtrb::Consumer<f32>, rate: Arc<AtomicU32>, base: Arc<std::sync::atomic::AtomicU64> },
+    /// `file`: file mode playback starting at that file position.
+    NewStream { consumer: rtrb::Consumer<f32>, rate: Arc<AtomicU32>, base: Arc<std::sync::atomic::AtomicU64>, file: Option<FileStart> },
     Quit,
 }
+
+/// File mode: a playback stream starts at `start` (a file frame) of `track`.
+pub struct FileStart {
+    pub track: Arc<crate::filemode::FileTrack>,
+    pub start: u64,
+}
+
+/// File mode: history rebuilt from the file before the playback position after a seek.
+const PREROLL_SECS: f64 = 8.0;
 
 pub struct Analysis {
     pub shared: Arc<Mutex<AnalysisShared>>,
@@ -516,26 +538,122 @@ fn on_track_change(
     }
 }
 
+/// Everything that turns incoming frames into shared history and analysis.
+struct Pipeline {
+    acc: Accum,
+    blocks: Vec<Block>,
+    loud: Option<LoudnessMeter>,
+    music: Option<crate::music::MusicAnalyzer>,
+    /// File mode: drum hits from the file's drum stem.
+    drums: Option<crate::music::MusicAnalyzer>,
+    file: Option<Arc<crate::filemode::FileTrack>>,
+    stream_base: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl Pipeline {
+    /// Add frames to history and run the analyzers on them (`loudness`: also the loudness
+    /// meter; off for file mode's rebuilt history, which was already measured).
+    fn ingest(&mut self, shared: &Mutex<AnalysisShared>, frames: &[[f32; 2]], loudness: bool) {
+        for f in frames {
+            if let Some(block) = self.acc.add(f[0], f[1]) {
+                self.blocks.push(block);
+            }
+        }
+        let start = {
+            let mut s = shared.lock();
+            for b in self.blocks.drain(..) {
+                s.push_block(b);
+            }
+            let start = s.frames;
+            if let Some(b) = self.stream_base.take() {
+                b.store(start, Ordering::Release);
+            }
+            s.push_frames(frames);
+            if let Some(tx) = &s.ml_tx {
+                let _ = tx.try_send((start, frames.to_vec()));
+            }
+            start
+        };
+        if loudness && let Some(l) = &mut self.loud {
+            l.feed(frames.as_flattened(), shared);
+        }
+        if let Some(m) = &mut self.music {
+            m.feed(frames, &mut |f: &mut dyn FnMut(&mut crate::music::MusicShared)| f(&mut shared.lock().music));
+        }
+        if let (Some(d), Some(t)) = (&mut self.drums, &self.file) {
+            let drum: Vec<[f32; 2]> = (start..start + frames.len() as u64)
+                .map(|f| {
+                    let v = t.stem(crate::ml::STEM_DRUMS, f);
+                    [v, v]
+                })
+                .collect();
+            d.feed(&drum, &mut |f: &mut dyn FnMut(&mut crate::music::MusicShared)| f(&mut shared.lock().deep.drums));
+        }
+    }
+
+    /// File mode: start over at `fs.start`, with the history just before it rebuilt from the
+    /// file and the analyzers seeded with what's known about the whole song.
+    fn start_file(&mut self, shared: &Mutex<AnalysisShared>, fs: FileStart, rate: u32) {
+        let track = fs.track;
+        let start = fs.start.min(track.len());
+        let p0 = ((start as f64 - PREROLL_SECS * rate as f64).max(0.0) as u64) / BLOCK as u64 * BLOCK as u64;
+        {
+            let mut s = shared.lock();
+            s.reset_at(rate, p0);
+            if s.deep.file.as_ref().is_none_or(|t| !Arc::ptr_eq(t, &track)) {
+                s.deep.load_file(track.clone());
+                s.lufs_hint = track.seed.lufs;
+                if let Some(lufs) = s.lufs_hint {
+                    let cfg = &s.auto_gain_cfg;
+                    s.auto_gain_db = (cfg.target_lufs - lufs).clamp(-cfg.max_db, cfg.max_db);
+                }
+            }
+            let mut m = crate::music::MusicAnalyzer::new(rate, p0, &mut s.music);
+            m.reset_song(&mut s.music, Some(&track.seed));
+            self.music = Some(m);
+            self.drums = Some(crate::music::MusicAnalyzer::new_drums_only(rate, p0, &mut s.deep.drums));
+        }
+        if self.loud.is_none() {
+            self.loud = LoudnessMeter::new(rate);
+        }
+        self.acc = Accum::new();
+        self.file = Some(track.clone());
+        for chunk in track.audio[p0 as usize..start as usize].chunks(4096) {
+            self.ingest(shared, chunk, false);
+        }
+    }
+}
+
 fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
     let mut input: Option<(rtrb::Consumer<f32>, Arc<AtomicU32>)> = None;
-    let mut acc = Accum::new();
-    let mut blocks: Vec<Block> = Vec::with_capacity(8192);
+    let mut p = Pipeline { acc: Accum::new(), blocks: Vec::with_capacity(8192), loud: None, music: None, drums: None, file: None, stream_base: None };
     let mut frames: Vec<[f32; 2]> = Vec::with_capacity(1 << 16);
     let mut carry: Option<f32> = None;
-    let mut loud: Option<LoudnessMeter> = None;
-    let mut music: Option<crate::music::MusicAnalyzer> = None;
     let mut cache = crate::trackcache::TrackCache::load();
     let mut current_track: Option<crate::nowplaying::Track> = None;
-    let mut stream_base: Option<Arc<std::sync::atomic::AtomicU64>> = None;
 
     loop {
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                AnalysisMsg::NewStream { consumer, rate, base } => {
+                AnalysisMsg::NewStream { consumer, rate, base, file } => {
+                    let r = rate.load(Ordering::Acquire);
                     input = Some((consumer, rate));
-                    stream_base = Some(base);
-                    acc = Accum::new();
+                    p.stream_base = Some(base);
+                    p.acc = Accum::new();
                     carry = None;
+                    match file {
+                        Some(fs) => p.start_file(&shared, fs, r),
+                        None => {
+                            if p.file.take().is_some() {
+                                // Leaving file mode: start fresh on the next audio.
+                                p.drums = None;
+                                let mut s = shared.lock();
+                                s.rate = 0;
+                                s.deep = Default::default();
+                                s.lufs_hint = None;
+                            }
+                        }
+                    }
                 }
                 AnalysisMsg::Quit => return,
             }
@@ -543,7 +661,7 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
 
         let change = shared.lock().track_change.take();
         if let Some(track) = change {
-            on_track_change(&shared, &mut cache, current_track.as_ref(), &track, music.as_mut());
+            on_track_change(&shared, &mut cache, current_track.as_ref(), &track, p.music.as_mut());
             current_track = Some(track);
         }
 
@@ -558,44 +676,20 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
                 } else {
                     if shared.lock().rate != rate {
                         shared.lock().reset(rate);
-                        acc = Accum::new();
-                        loud = LoudnessMeter::new(rate);
-                        music = Some(crate::music::MusicAnalyzer::new(rate, 0, &mut shared.lock().music));
+                        p.acc = Accum::new();
+                        p.loud = LoudnessMeter::new(rate);
+                        p.music = Some(crate::music::MusicAnalyzer::new(rate, 0, &mut shared.lock().music));
                     }
                     let (a, b) = chunk.as_slices();
                     for &v in a.iter().chain(b.iter()) {
                         match carry.take() {
                             None => carry = Some(v),
-                            Some(l) => {
-                                frames.push([l, v]);
-                                if let Some(block) = acc.add(l, v) {
-                                    blocks.push(block);
-                                }
-                            }
+                            Some(l) => frames.push([l, v]),
                         }
                     }
                     chunk.commit_all();
                     if !frames.is_empty() {
-                        {
-                            let mut s = shared.lock();
-                            for b in blocks.drain(..) {
-                                s.push_block(b);
-                            }
-                            let start = s.frames;
-                            if let Some(b) = stream_base.take() {
-                                b.store(start, Ordering::Release);
-                            }
-                            s.push_frames(&frames);
-                            if let Some(tx) = &s.ml_tx {
-                                let _ = tx.try_send((start, frames.clone()));
-                            }
-                        }
-                        if let Some(l) = &mut loud {
-                            l.feed(frames.as_flattened(), &shared);
-                        }
-                        if let Some(m) = &mut music {
-                            m.feed(&frames, &mut |f: &mut dyn FnMut(&mut crate::music::MusicShared)| f(&mut shared.lock().music));
-                        }
+                        p.ingest(&shared, &frames, true);
                         frames.clear();
                     }
                 }

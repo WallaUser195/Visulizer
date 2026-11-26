@@ -191,6 +191,17 @@ Notes from Phase 2:
       note/melody detection skipped then; stem "Listen to" options grayed out
 - [x] Beat view: configurable shown tempo range (half/double, pulse follows); half/double readout
 
+### v0.13 — Start screen and file mode (basics) ✅
+- [x] Start screen: Live / Deep / File cards, recent files, drop a file; Modes button returns
+- [x] File mode: ffmpeg decode → worker `--file` (htdemucs_6s with 2 shifts, CREPE full +
+      Viterbi on vocals/bass, Basic Pitch per stem, Beat This! on the whole song) → cache per
+      file; live analyzers run over the whole file once for key/tempo seed; EBU R128 loudness
+      for auto gain from the first second
+- [x] Playback stream feeds the analysis with file positions; seek = new stream + history
+      rebuilt from the file (8 s); drum stem analyzer; hear a stem; whole-song tempo
+- [x] Transport bar: play/pause, time, whole-song overview to seek; Space, ←/→
+- Next (user-guided): more file-mode features; overlay and other modes on the start screen
+
 ### Phase 4 — Listening mode
 - [ ] Widget/overlay mode (transparent, borderless, always on top)
 - [ ] Beat-synced theme effects, preset switching, chord display

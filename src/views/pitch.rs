@@ -91,7 +91,7 @@ impl PitchView {
             let m = &a.music;
             let n = (self.history_secs * m.hop_rate) as usize;
             let now_frame = a.now_frame();
-            let deep = a.delay_frames > 0 && a.deep.covers(now_frame);
+            let deep = a.deep_at(now_frame);
             let lookahead = now_frame + crate::audio::DEEP_RATE as u64 / 2;
             // A 10 ms pitch line from Deep mode: heard part and the part just ahead.
             let line = |v: &std::collections::VecDeque<(u64, f32, f32)>| -> (Vec<Pitch>, Vec<Pitch>, f32) {

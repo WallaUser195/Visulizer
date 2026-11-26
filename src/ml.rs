@@ -66,6 +66,34 @@ impl DeepTempo {
         if self.period > 0.0 { crate::music::snap_bpm((60.0 * crate::audio::DEEP_RATE as f64 / self.period) as f32) } else { 0.0 }
     }
 
+    /// File mode: the tempo of the whole song at once (medians over every beat and bar, so a
+    /// section where the model marks only every other bar can't pull it to half time).
+    pub fn from_whole(beats: &[(u64, bool)]) -> DeepTempo {
+        let median = |mut v: Vec<u64>| -> Option<f64> {
+            if v.is_empty() {
+                return None;
+            }
+            v.sort_unstable();
+            Some(v[v.len() / 2] as f64)
+        };
+        let Some(ibi) = median(beats.windows(2).map(|w| w[1].0 - w[0].0).collect()) else { return DeepTempo::default() };
+        let downs: Vec<u64> = beats.iter().filter(|b| b.1).map(|b| b.0).collect();
+        let bar = median(downs.windows(2).map(|w| w[1] - w[0]).collect());
+        let mut bpb = bar.map_or(4, |b| ((b / ibi).round() as u32).clamp(2, 8));
+        if bpb == 8 {
+            bpb = 4; // downbeats marked every other bar
+        }
+        let mut period = ibi;
+        let rate = crate::audio::DEEP_RATE as f64;
+        while 60.0 * rate / period > 180.0 {
+            period *= 2.0;
+        }
+        while 60.0 * rate / period < 60.0 {
+            period /= 2.0;
+        }
+        DeepTempo { period, beats_per_bar: bpb, locked: true, ..Default::default() }
+    }
+
     fn update(&mut self, beats: &[(u64, bool)]) {
         let Some(&(newest, _)) = beats.last() else { return };
         let rate = crate::audio::DEEP_RATE as u64;
@@ -152,6 +180,8 @@ pub struct DeepShared {
     pub tempo: DeepTempo,
     /// Musical analysis (onsets, drum hits) of the drum stem alone.
     pub drums: MusicShared,
+    /// File mode: results for the whole file (analysis frames = file frames).
+    pub file: Option<Arc<crate::filemode::FileTrack>>,
 }
 
 impl DeepShared {
@@ -161,8 +191,34 @@ impl DeepShared {
     }
 
 
+    /// File mode: take every result from an analyzed file. Frames are file positions.
+    pub fn load_file(&mut self, track: Arc<crate::filemode::FileTrack>) {
+        let tempo = DeepTempo::from_whole(&track.beats);
+        *self = DeepShared {
+            running: true,
+            status: "File".into(),
+            stem_count: track.stem_count,
+            stems_from: 0,
+            stems_end: track.len(),
+            vocals: track.vocals.iter().copied().collect(),
+            bass: track.bass.iter().copied().collect(),
+            notes: track.notes.clone(),
+            beats: track.beats.clone(),
+            tempo,
+            file: Some(track),
+            ..Default::default()
+        };
+    }
+
     /// Append one stem's audio for frames `[from, to)` to `out` as stereo (zeros where missing).
     pub fn copy_stem(&self, stem: usize, from: u64, to: u64, out: &mut Vec<[f32; 2]>) {
+        if let Some(t) = &self.file {
+            out.extend((from..to).map(|f| {
+                let v = t.stem(stem, f);
+                [v, v]
+            }));
+            return;
+        }
         out.extend((from..to).map(|f| {
             let v = if !self.stems.is_empty() && f >= self.stems_from && f < self.stems_end {
                 self.stems[(f % STEM_RING as u64) as usize][stem]
@@ -176,6 +232,9 @@ impl DeepShared {
     /// (min, max) of a stem for the block containing frame `block * STEM_BLOCK`.
     pub fn stem_block(&self, stem: usize, block: u64) -> [f32; 2] {
         let f = block * STEM_BLOCK;
+        if let Some(t) = &self.file {
+            return t.stem_block(stem, block);
+        }
         if self.blocks.is_empty() || f < self.stems_from || f >= self.stems_end {
             return [0.0; 2];
         }
@@ -218,6 +277,30 @@ pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("visualizer")
 }
 
+/// The venv's Python and the worker script (written out fresh from the binary).
+pub fn worker_script() -> Result<(PathBuf, PathBuf)> {
+    let dir = data_dir();
+    let python = dir.join("venv/bin/python");
+    if !python.exists() {
+        bail!("models not installed (expected {})", python.display());
+    }
+    let script = dir.join("worker.py");
+    std::fs::write(&script, WORKER_SRC).context("writing worker.py")?;
+    Ok((python, script))
+}
+
+/// Read one worker message (`<u32 len><json><u32 len><payload>`); None at end of stream.
+pub fn read_message(r: &mut impl Read) -> Option<(serde_json::Value, Vec<u8>)> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b).ok()?;
+    let mut j = vec![0u8; u32::from_le_bytes(b) as usize];
+    r.read_exact(&mut j).ok()?;
+    r.read_exact(&mut b).ok()?;
+    let mut payload = vec![0u8; u32::from_le_bytes(b) as usize];
+    r.read_exact(&mut payload).ok()?;
+    Some((serde_json::from_slice(&j).unwrap_or_default(), payload))
+}
+
 pub struct Worker {
     child: Child,
 }
@@ -233,13 +316,7 @@ impl Worker {
     /// Start the worker and connect it to the analysis (which forwards captured audio).
     /// `model` is a Demucs model name (see MODELS).
     pub fn start(shared: Arc<Mutex<AnalysisShared>>, model: &str) -> Result<Worker> {
-        let dir = data_dir();
-        let python = dir.join("venv/bin/python");
-        if !python.exists() {
-            bail!("models not installed (expected {})", python.display());
-        }
-        let script = dir.join("worker.py");
-        std::fs::write(&script, WORKER_SRC).context("writing worker.py")?;
+        let (python, script) = worker_script()?;
         let mut child = Command::new(&python)
             .arg("-u")
             .arg(&script)
@@ -293,23 +370,7 @@ impl Worker {
 fn read_results(stdout: impl Read, shared: Arc<Mutex<AnalysisShared>>) {
     let mut r = BufReader::new(stdout);
     let mut drums: Option<(MusicAnalyzer, u64)> = None; // analyzer, next expected frame
-    let read_u32 = |r: &mut BufReader<_>| -> Option<u32> {
-        let mut b = [0u8; 4];
-        r.read_exact(&mut b).ok()?;
-        Some(u32::from_le_bytes(b))
-    };
-    loop {
-        let Some(jl) = read_u32(&mut r) else { break };
-        let mut j = vec![0u8; jl as usize];
-        if r.read_exact(&mut j).is_err() {
-            break;
-        }
-        let Some(pl) = read_u32(&mut r) else { break };
-        let mut payload = vec![0u8; pl as usize];
-        if r.read_exact(&mut payload).is_err() {
-            break;
-        }
-        let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&j) else { continue };
+    while let Some((msg, payload)) = read_message(&mut r) {
         let num = |k: &str| msg.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
         let floats = |k: &str| -> Vec<f32> {
             msg.get(k).and_then(|v| v.as_array()).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default()
@@ -399,3 +460,4 @@ fn read_results(stdout: impl Read, shared: Arc<Mutex<AnalysisShared>>) {
         s.deep.status = "Model worker stopped".into();
     }
 }
+
