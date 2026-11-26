@@ -297,7 +297,8 @@ impl State {
         // Analysis now comes from our sink, not the tap.
         self.disconnect();
         let ee = self.easyeffects().map(|n| n.serial.to_string());
-        match deep::start(&self.core, self.deep_delay.unwrap_or(0.0), &self.analysis_tx, ee, self.analysis.clone()) {
+        let fill = self.shared.lock().deep_fill.clone();
+        match deep::start(&self.core, self.deep_delay.unwrap_or(0.0), &self.analysis_tx, ee, self.analysis.clone(), fill) {
             Ok(mut deep) => {
                 deep.set_monitor(self.monitor);
                 self.deep = Some(deep);

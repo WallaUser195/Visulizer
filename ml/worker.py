@@ -203,31 +203,35 @@ def main():
         timings["demucs"] = time.time() - t
         send({"type": "stems", "start": int(r0), "frames": int(hop_n), "names": sources}, region.tobytes())
 
-        vocals = mono[sources.index("vocals")]
 
-        # ---- Vocal pitch (CREPE on the vocal stem) ----
+        # ---- Pitch lines (CREPE on the vocal and bass stems; both are usually monophonic) ----
         t = time.time()
-        try:
-            with torch.no_grad():
-                v16 = AF.resample(vocals[None], RATE, 16000)
-                f0, per = torchcrepe.predict(
-                    v16, 16000, hop_length=160, fmin=60.0, fmax=1100.0, model="full",
-                    decoder=torchcrepe.decode.viterbi, return_periodicity=True, batch_size=1024, device=dev,
-                )
-                per = torchcrepe.filter.median(per, 3)
-                per = torchcrepe.threshold.Silence(-60.0)(per, v16, 16000, 160)
-            f0 = f0[0].cpu().numpy()
-            per = per[0].cpu().numpy()
-            # Frame k is centered at k * 10 ms from the window start.
-            k0 = int(np.ceil(ctx_l / CREPE_HOP))
-            k1 = int((ctx_l + hop_n) / CREPE_HOP)
-            send({
-                "type": "vocals", "start": int(w0 + k0 * CREPE_HOP), "hop": CREPE_HOP,
-                "f0": [round(float(v), 2) for v in f0[k0:k1]],
-                "conf": [round(float(v), 3) for v in np.nan_to_num(per[k0:k1])],
-            })
-        except Exception:  # noqa: BLE001
-            log("crepe failed:", traceback.format_exc())
+        for kind, idx, fmin, fmax in (("vocals", sources.index("vocals"), 60.0, 1100.0), ("bass", sources.index("bass"), 33.0, 400.0)):
+            try:
+                with torch.no_grad():
+                    x16 = AF.resample(mono[idx][None], RATE, 16000)
+                    f0, per = torchcrepe.predict(
+                        x16, 16000, hop_length=160, fmin=fmin, fmax=fmax, model="full",
+                        decoder=torchcrepe.decode.viterbi, return_periodicity=True, batch_size=1024, device=dev,
+                    )
+                    per = torchcrepe.filter.median(per, 3)
+                    # Silence gate on the stem's plain level. (torchcrepe's own Silence filter is
+                    # A-weighted, which wrongly mutes bass and dulls low voices.)
+                    frames = torch.nn.functional.pad(x16, (512, 512)).unfold(-1, 1024, 160)[..., : per.shape[-1], :]
+                    level_db = 10.0 * torch.log10(frames.pow(2).mean(-1) + 1e-12)
+                    per = torch.where(level_db < -55.0, torch.zeros_like(per), per)
+                f0 = f0[0].cpu().numpy()
+                per = per[0].cpu().numpy()
+                # Frame k is centered at k * 10 ms from the window start.
+                k0 = int(np.ceil(ctx_l / CREPE_HOP))
+                k1 = int((ctx_l + hop_n) / CREPE_HOP)
+                send({
+                    "type": kind, "start": int(w0 + k0 * CREPE_HOP), "hop": CREPE_HOP,
+                    "f0": [round(float(v), 2) for v in f0[k0:k1]],
+                    "conf": [round(float(v), 3) for v in np.nan_to_num(per[k0:k1])],
+                })
+            except Exception:  # noqa: BLE001
+                log("crepe failed:", traceback.format_exc())
         timings["crepe"] = time.time() - t
 
         # ---- Notes (Basic Pitch on each tonal stem, so every note knows its source) ----

@@ -28,8 +28,8 @@ pub struct VizApp {
     /// Deep mode is on; the preset to go back to when it's turned off.
     deep: Option<Option<String>>,
     deep_error: Option<String>,
-    /// Stem being listened to instead of the mix (Deep mode debug listening).
-    monitor: crate::views::AudioSource,
+    /// Stem being listened to instead of the mix (last value sent to the audio routing).
+    monitor: Option<usize>,
     analysis: Analysis,
     saved: (String, String),
     last_save_check: f64,
@@ -237,8 +237,7 @@ impl VizApp {
                 Ok("other") => A::Other,
                 _ => A::Mix,
             };
-            app.monitor = hear;
-            app.audio.set_monitor(hear.stem());
+            app.analysis.shared.lock().hear = hear.stem();
         }
         Ok(app)
     }
@@ -548,7 +547,8 @@ impl VizApp {
             }
         } else if !on && let Some(previous) = self.deep.take() {
             self.audio.set_deep(None);
-            self.monitor = Default::default();
+            self.monitor = None;
+            self.analysis.shared.lock().hear = None;
             self.audio.set_monitor(None);
             self.worker = None; // stops the process
             {
@@ -587,6 +587,20 @@ impl VizApp {
                 (a.deep.status.clone(), a.deep.load)
             };
             let conflict = self.audio.shared.lock().deep_conflict.clone();
+            // Loading: models starting, then the delay filling up until the first sound.
+            let fill = self.audio.shared.lock().deep_fill.load(std::sync::atomic::Ordering::Relaxed);
+            if self.deep_error.is_none() && conflict.is_none() && fill < 1000 {
+                let delay = self.config.deep_delay_secs;
+                let secs = fill as f32 / 1000.0 * delay;
+                let label = if status == "Running" || status.is_empty() {
+                    format!("{secs:.1} / {delay:.0} s until sound")
+                } else {
+                    format!("{status}  {secs:.1} / {delay:.0} s")
+                };
+                ui.add(egui::ProgressBar::new(fill as f32 / 1000.0).desired_width(190.0).text(RichText::new(label).small()));
+                ui.ctx().request_repaint();
+                return;
+            }
             let text = match self.deep_error.as_ref().or(conflict.as_ref()) {
                 Some(e) => e.clone(),
                 None if status == "Running" => format!("models {:.0}% busy", load / 2.0 * 100.0),
@@ -594,31 +608,6 @@ impl VizApp {
             };
             let problem = self.deep_error.is_some() || conflict.is_some() || text.starts_with("Error");
             let col = if problem { colors.clip.c32() } else { colors.text_dim.c32() };
-            // Debug listening: hear what a stem sounds like.
-            let mut hear = self.monitor;
-            use crate::views::AudioSource as A;
-            let label = match hear {
-                A::Mix => "Hear: mix",
-                A::Vocals => "Hear: vocals",
-                A::Drums => "Hear: drums",
-                A::Bass => "Hear: bass",
-                A::Other => "Hear: other",
-            };
-            let label = if hear == A::Mix { RichText::new(label) } else { RichText::new(label).color(colors.warn.c32()) };
-            ui.menu_button(label, |ui| {
-                for (v, name) in [(A::Mix, "Mix (normal)"), (A::Vocals, "Vocals only"), (A::Drums, "Drums only"), (A::Bass, "Bass only"), (A::Other, "Other instruments only")] {
-                    if ui.selectable_label(hear == v, name).clicked() {
-                        hear = v;
-                        ui.close();
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Listen to one separated stem instead of the mix, to hear what the models are working with.");
-            if hear != self.monitor {
-                self.monitor = hear;
-                self.audio.set_monitor(hear.stem());
-            }
             if problem {
                 // Long explanations go in the tooltip; the bar shows a short version.
                 ui.label(RichText::new("Deep mode can't route the audio — hover").small().color(col)).on_hover_text(text);
@@ -667,6 +656,13 @@ impl eframe::App for VizApp {
             let cx = ViewCtx { theme: &self.themes.current, analysis: &self.analysis.shared, auto_gain_db };
             self.layout_ui.show(&mut self.layout, ui, &cx);
         });
+
+        // The Stems view's "hear" switches → audio routing.
+        let hear = self.analysis.shared.lock().hear;
+        if hear != self.monitor {
+            self.monitor = hear;
+            self.audio.set_monitor(hear);
+        }
 
         // Visualizer: always animate.
         ctx.request_repaint();

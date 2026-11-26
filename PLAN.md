@@ -162,6 +162,19 @@ Notes from Phase 2:
 - [x] Chord recognition (templates + Viterbi) shown on the piano roll and keys
 - Open: which other modules misbehave on very loud songs (needs examples)
 
+### v0.10 feedback round ✅
+- [x] Kicks on the drum stem skip the shape check (it rejected boomy kicks)
+- [x] Tempo folded into 60–180 BPM (half time instead of 280+), whole-number snapping; tonal
+      onsets help songs with few drums; Deep: bar-based tempo folded the same way
+- [x] Piano roll speed: scroll over the roll; "Speed" at the top of its settings
+- [x] Chords: look-ahead in Deep mode, min length 0.6 s, confidence gating; dots on chord notes;
+      chord-colored notes in Part mode (bands removed)
+- [x] Pitch view sources: Vocals / Bass line (CREPE on bass stem) / Lead melody (instrument
+      skyline) / Solo; auto range
+- [x] CREPE fixes: plain level gate instead of A-weighted silence filter (it muted bass and dulled
+      low voices); bass fmin 33 Hz (below 32.7 Hz CREPE returns nothing)
+- [x] Hear switches on the Stems module; Deep loading bar; beats per bar in the Beat view
+
 ### Phase 4 — Listening mode
 - [ ] Widget/overlay mode (transparent, borderless, always on top)
 - [ ] Beat-synced theme effects, preset switching, chord display

@@ -249,6 +249,7 @@ pub struct MusicAnalyzer {
     buf: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
     prev_log: Vec<f32>,
+    prev_tonal_log: Vec<f32>,
     band_thresh: [Adaptive; 3],
     band_prev: [[f32; 2]; 3],
     last_hit: [u64; 3],
@@ -540,6 +541,7 @@ impl MusicAnalyzer {
             buf: vec![Complex::default(); CHROMA_FFT],
             scratch: vec![Complex::default(); scratch_len],
             prev_log: vec![0.0; ONSET_FFT / 2],
+            prev_tonal_log: vec![0.0; ONSET_FFT / 2],
             band_thresh: std::array::from_fn(|_| Adaptive::new(hop_rate, 1.0)),
             band_prev: [[0.0; 2]; 3],
             last_hit: [0; 3],
@@ -628,12 +630,17 @@ impl MusicAnalyzer {
         let mut band_flux = [0.0f32; 3];
         let mut band_bins = [0usize; 3];
         let mut band_energy = [0.0f32; 3];
+        let mut tonal_flux = 0.0;
         for (i, &m) in mags.iter().enumerate() {
             let mp = m * pmask[i];
             let lm = (1.0 + 1000.0 * mp).ln();
             let d = (lm - self.prev_log[i]).max(0.0);
             self.prev_log[i] = lm;
             flux += d;
+            // Tonal changes (new chords/notes) also carry the pulse in songs with few drums.
+            let lt = (1.0 + 1000.0 * (m - mp)).ln();
+            tonal_flux += (lt - self.prev_tonal_log[i]).max(0.0);
+            self.prev_tonal_log[i] = lt;
             let f = i as f32 * bin_hz;
             for drum in DRUMS {
                 let (lo, hi) = drum.band();
@@ -644,7 +651,7 @@ impl MusicAnalyzer {
                 }
             }
         }
-        let flux = flux / mags.len() as f32;
+        let flux = (flux + 0.35 * tonal_flux) / mags.len() as f32;
 
         // Low-end energy and centroid (35–200 Hz) per hop: kicks decay fast and drop in pitch.
         // Uses the short FFT: the long one's window spans the previous note and blurs the shape.
@@ -673,8 +680,10 @@ impl MusicAnalyzer {
             if p1 > 1.0 && p1 >= p2 && p1 >= env[d] && audible && hop_index.saturating_sub(self.last_hit[d]) > ref_hops {
                 self.last_hit[d] = hop_index;
                 let hit = DrumHit { hop: hop_index.saturating_sub(1), drum, strength: p1 };
-                if drum == Drum::Kick {
-                    self.pending_kicks.push(hit); // confirmed once its shape is known
+                // On a mix, a kick is confirmed only once its shape is known (bass notes look
+                // similar). An isolated drum stem has no bass notes, so take it as is.
+                if drum == Drum::Kick && !self.drums_only {
+                    self.pending_kicks.push(hit);
                 } else {
                     hits.push(hit);
                 }
@@ -931,7 +940,8 @@ fn update_tempo(s: &mut MusicShared) {
     let env: Vec<f32> = s.onset.iter().skip(s.onset.len() - n).copied().collect();
     let mean = env.iter().sum::<f32>() / n as f32;
     let e: Vec<f32> = env.iter().map(|v| (v - mean).max(0.0)).collect();
-    let lag_min = (60.0 / 200.0 * hr) as usize;
+    // 60–180 BPM: faster songs are shown at half time (more readable than 280+).
+    let lag_min = (60.0 / 180.0 * hr) as usize;
     let lag_max = ((60.0 / 60.0 * hr) as usize).min(n / 2);
     let r0: f32 = e.iter().map(|v| v * v).sum::<f32>().max(1e-9);
     let acf = |lag: usize| -> f32 { (0..n - lag).map(|i| e[i] * e[i + lag]).sum::<f32>() / r0 };
@@ -1007,7 +1017,7 @@ fn update_tempo(s: &mut MusicShared) {
         }
     }
     t.confidence += (confidence - t.confidence) * 0.3;
-    t.bpm = 60.0 * hr / t.period;
+    t.bpm = snap_bpm(60.0 * hr / t.period);
 
     // Beat phase: which offset within one period lines up best with recent onsets?
     let p = t.period as f64;
@@ -1039,6 +1049,12 @@ fn update_tempo(s: &mut MusicShared) {
         err -= (err / p).round() * p;
         t.next_beat += 0.35 * err;
     }
+}
+
+/// Tempos are usually whole numbers: show 79.6 as 80 (within half a BPM).
+pub fn snap_bpm(bpm: f32) -> f32 {
+    let r = bpm.round();
+    if (bpm - r).abs() < 0.5 { r } else { bpm }
 }
 
 fn advance_beats(s: &mut MusicShared, hop: f64, cap: usize) {

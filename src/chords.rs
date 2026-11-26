@@ -47,7 +47,7 @@ impl Quality {
         match self {
             Quality::Major | Quality::Minor => 0.0,
             Quality::Dom7 | Quality::Maj7 | Quality::Min7 => 0.04,
-            Quality::Dim | Quality::Sus4 | Quality::Sus2 => 0.06,
+            Quality::Dim | Quality::Sus4 | Quality::Sus2 => 0.1,
         }
     }
 }
@@ -87,6 +87,44 @@ pub struct Settings {
     pub rich: bool,
     /// Viterbi bonus for keeping the same chord; higher = changes less often.
     pub stickiness: f32,
+}
+
+/// A recognized chord over frames `[start, end)` with its average match (0..~1.2).
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub chord: Chord,
+    pub score: f32,
+}
+
+/// `detect`, then merge into spans: chords shorter than `min_frames` are absorbed by the
+/// previous chord, and spans whose average match is below `min_score` are dropped (sections
+/// without a clear chord show nothing rather than a guess).
+pub fn spans(frames: &[ChromaFrame], settings: &Settings, min_frames: usize, min_score: f32) -> Vec<Span> {
+    let per = detect(frames, settings);
+    let mut out: Vec<Span> = Vec::new();
+    for (i, c) in per.iter().enumerate() {
+        let Some(c) = c else { continue };
+        let sc = score(&frames[i], c);
+        match out.last_mut() {
+            Some(last) if last.chord == *c && last.end == i => {
+                last.score = (last.score * (last.end - last.start) as f32 + sc) / (last.end - last.start + 1) as f32;
+                last.end = i + 1;
+            }
+            _ => out.push(Span { start: i, end: i + 1, chord: *c, score: sc }),
+        }
+    }
+    // Absorb chords that are too short into the previous one when they touch.
+    let mut merged: Vec<Span> = Vec::new();
+    for s in out {
+        match merged.last_mut() {
+            Some(last) if s.end - s.start < min_frames && last.end == s.start => last.end = s.end,
+            _ => merged.push(s),
+        }
+    }
+    merged.retain(|s| s.score >= min_score && s.end - s.start >= min_frames.min(2));
+    merged
 }
 
 fn score(f: &ChromaFrame, c: &Chord) -> f32 {

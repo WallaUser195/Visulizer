@@ -98,6 +98,8 @@ pub struct AudioShared {
     pub deep_delay: Option<f32>,
     /// Deep mode routing problem to show the user (e.g. EasyEffects took the app back).
     pub deep_conflict: Option<String>,
+    /// How full the delay line is, per mille, until it starts playing (1000 = playing).
+    pub deep_fill: Arc<std::sync::atomic::AtomicU32>,
 }
 
 pub enum Command {

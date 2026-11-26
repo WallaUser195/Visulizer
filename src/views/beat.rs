@@ -79,7 +79,10 @@ impl Beat {
         painter.text(
             area.left_top() + vec2(0.0, big.size + 2.0),
             Align2::LEFT_TOP,
-            format!("BPM · {:.0}% sure", tempo.confidence * 100.0),
+            match deep_bar {
+                Some(b) => format!("BPM · {b} beats per bar"),
+                None => format!("BPM · {:.0}% sure", tempo.confidence * 100.0),
+            },
             FontId::proportional(fs * 0.75),
             c.text_dim.c32(),
         );

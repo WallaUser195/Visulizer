@@ -62,6 +62,8 @@ pub struct Piano {
     pub rich_chords: bool,
     /// How reluctant chords are to change (higher = steadier).
     pub chord_stickiness: f32,
+    /// With "Color by: Part", give notes that belong to the current chord the chord's color.
+    pub chord_note_color: bool,
     pub low_key: f32,
     pub high_key: f32,
     pub fft_log2: u32,
@@ -95,7 +97,8 @@ impl Default for Piano {
             min_note_ms: 100.0,
             show_chords: true,
             rich_chords: true,
-            chord_stickiness: 0.15,
+            chord_stickiness: 0.3,
+            chord_note_color: true,
             low_key: 28.0, // E1
             high_key: 96.0, // C7
             fft_log2: 14,
@@ -144,6 +147,12 @@ fn key_layout(low: i32, high: i32) -> (Vec<(i32, f32, f32)>, f32) {
 impl Piano {
     pub fn ui(&mut self, ui: &mut Ui, cx: &ViewCtx, id: u64) -> Response {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        // Scroll over the roll: change its speed (roll length), 0.25 s per notch.
+        let (steps, fine) = super::wheel_steps(ui, &resp);
+        if steps != 0.0 && self.mode == Mode::Notes {
+            self.roll_secs = (self.roll_secs - steps * if fine { 0.05 } else { 0.25 }).clamp(0.5, 20.0);
+            ui.data_mut(|d| d.insert_temp(resp.id.with("roll_changed"), ui.input(|i| i.time)));
+        }
         if rect.width() < 20.0 || rect.height() < 20.0 {
             return resp;
         }
@@ -155,6 +164,7 @@ impl Piano {
         let n_fft = 1usize << self.fft_log2.clamp(12, fft::MAX_LOG2);
 
         let (color_by, mode) = (self.color_by, self.mode);
+        let chord_color = self.chord_note_color && self.color_by == NoteColor::Part;
         let rt = &mut self.rt;
         if rt.analyzer.as_ref().is_none_or(|a| a.size != n_fft) {
             rt.analyzer = Some(Analyzer::new(n_fft));
@@ -242,7 +252,15 @@ impl Piano {
             let chords = if self.show_chords && self.mode == Mode::Notes {
                 let win = (0.2 * m.hop_rate).max(1.0) as u64;
                 let span = ((self.roll_secs + 2.0) * m.hop_rate) as u64;
-                let k_end = now as u64 / win + 1;
+                // Deep mode: also look up to 1.5 s ahead (already analyzed, not yet heard), so the
+                // smoothing works in both directions.
+                let ahead = if deep {
+                    let stems_end_hop = a.deep.stems_end.saturating_sub(m.base_frame) / crate::music::HOP as u64;
+                    (stems_end_hop as f64 - now).clamp(0.0, 1.5 * m.hop_rate as f64) as u64
+                } else {
+                    0
+                };
+                let k_end = (now as u64 + ahead) / win + 1;
                 let k_start = k_end.saturating_sub(span / win + 1);
                 let mut frames = vec![crate::chords::ChromaFrame::default(); (k_end - k_start) as usize];
                 if deep {
@@ -278,18 +296,11 @@ impl Piano {
                     }
                 }
                 let settings = crate::chords::Settings { rich: self.rich_chords, stickiness: self.chord_stickiness };
-                let per_frame = crate::chords::detect(&frames, &settings);
-                // Merge equal neighbors into spans (start hop, end hop, chord).
-                let mut spans: Vec<(u64, u64, crate::chords::Chord)> = Vec::new();
-                for (i, c) in per_frame.iter().enumerate() {
-                    let (s0, e0) = ((k_start + i as u64) * win, (k_start + i as u64 + 1) * win);
-                    match (c, spans.last_mut()) {
-                        (Some(c), Some(last)) if last.2 == *c && last.1 == s0 => last.1 = e0,
-                        (Some(c), _) => spans.push((s0, e0, *c)),
-                        _ => {}
-                    }
-                }
-                spans
+                // Chords last at least ~0.6 s, and only clear matches are shown.
+                crate::chords::spans(&frames, &settings, 3, 0.75)
+                    .into_iter()
+                    .map(|sp| ((k_start + sp.start as u64) * win, (k_start + sp.end as u64) * win, sp.chord))
+                    .collect::<Vec<_>>()
             } else {
                 Vec::new()
             };
@@ -350,53 +361,41 @@ impl Piano {
                     let end = n.end_hop.map_or(now_hop, |e| e as f64);
                     let y0 = -1.0 + 2.0 * ((now_hop - end) / span) as f32;
                     let y1 = -1.0 + 2.0 * ((now_hop - n.start_hop as f64) / span) as f32;
-                    let mut c = note_color(color_by, n, theme).f32();
+                    let mut c = match chord_of(&chords, n, now_hop) {
+                        Some(ch) if chord_color => theme.notes[ch.root].f32(),
+                        _ => note_color(color_by, n, theme).f32(),
+                    };
                     c[3] *= 0.45 + 0.55 * n.strength.clamp(0.0, 1.0);
                     let pad = 0.08 * (x1 - x0);
                     Some(Bar { rect: [-1.0 + 2.0 * (x0 + pad), y0, -1.0 + 2.0 * (x1 - pad), y1.max(y0 + 2.0 / size[1] as f32)], color: c })
                 })
                 .collect();
-            // Chord bands behind the notes: a faint tint in the root's note color and a line where
-            // each chord starts.
-            let mut bands = Vec::new();
-            for &(c0, c1, chord) in &chords {
-                let y_new = -1.0 + 2.0 * ((now_hop - c1 as f64) / span) as f32;
-                let y_old = -1.0 + 2.0 * ((now_hop - c0 as f64) / span) as f32;
-                if y_old < -1.0 || y_new > 1.0 {
-                    continue;
-                }
-                let mut tint = theme.notes[chord.root].f32();
-                tint[3] *= 0.07;
-                bands.push(Bar { rect: [-1.0, y_new.max(-1.0), 1.0, y_old.min(1.0)], color: tint });
-                let mut line = theme.notes[chord.root].f32();
-                line[3] *= 0.35;
-                bands.push(Bar { rect: [-1.0, y_old - 2.0 / size[1] as f32, 1.0, y_old], color: line });
-            }
-            let layers = vec![
-                Layer::Bars(BarBatch { bars: bands, gradient: theme.spectrum.gradient.clone(), y_range: [-1.0, 1.0], opacity: 1.0 }),
-                Layer::Bars(BarBatch { bars, gradient: theme.spectrum.gradient.clone(), y_range: [-1.0, 1.0], opacity: 1.0 }),
-            ];
+            let layers = vec![Layer::Bars(BarBatch { bars, gradient: theme.spectrum.gradient.clone(), y_range: [-1.0, 1.0], opacity: 1.0 })];
             let fx = self.fx.params(ui, theme, theme.piano.glow);
             ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(bars_rect, SceneCallback { id, size, fx, layers }));
-            // Chord names where each chord starts, and the current chord large in the corner.
-            let font = egui::FontId::proportional(theme.style.font_size * 0.85);
-            for &(c0, _, chord) in &chords {
-                let age = (now_hop - c0 as f64) / span;
+            // Chord notes: a dot where each note joins the chord it belongs to.
+            let painter_roll = ui.painter_at(bars_rect);
+            for n in history.iter().chain(notes_on.iter()) {
+                let Some(chord) = chord_of(&chords, n, now_hop) else { continue };
+                let Some((x0, x1)) = key_x(n.midi) else { continue };
+                let start = chords
+                    .iter()
+                    .find(|c| c.2 == chord && (c.0 as f64) < n.end_hop.map_or(now_hop, |e| e as f64) && c.1 as f64 > n.start_hop as f64)
+                    .map_or(n.start_hop as f64, |c| (c.0 as f64).max(n.start_hop as f64));
+                let age = ((now_hop - start) / span) as f32;
                 if !(0.0..=1.0).contains(&age) {
                     continue;
                 }
-                let y = bars_rect.bottom() - age as f32 * bars_rect.height();
-                ui.painter_at(bars_rect).text(
-                    pos2(bars_rect.left() + 4.0, y + 1.0),
-                    egui::Align2::LEFT_TOP,
-                    chord.name(),
-                    font.clone(),
+                let x = bars_rect.left() + (x0 + x1) * 0.5 * bars_rect.width();
+                let y = bars_rect.bottom() - age * bars_rect.height() - 3.0;
+                painter_roll.circle(
+                    pos2(x, y),
+                    ((x1 - x0) * bars_rect.width() * 0.22).clamp(1.5, 4.0),
                     theme.notes[chord.root].c32(),
+                    Stroke::new(1.0, theme.colors.background.c32()),
                 );
             }
-            if let Some(&(_, c1, chord)) = chords.last()
-                && (now_hop - c1 as f64) < hop_rate as f64 * 0.5
-            {
+            if let Some(&(_, _, chord)) = chords.iter().find(|c| (c.0 as f64) <= now_hop && (c.1 as f64) >= now_hop) {
                 ui.painter_at(bars_rect).text(
                     bars_rect.right_top() + egui::vec2(-8.0, 4.0),
                     egui::Align2::RIGHT_TOP,
@@ -461,23 +460,43 @@ impl Piano {
                 }
             }
         }
-        // Current chord's notes: a dot on every key with that note name.
-        if let Some(&(_, c1, chord)) = chords.last()
-            && (now_hop - c1 as f64) < hop_rate as f64 * 0.5
+        // Dots on the keys of sounding notes that belong to the current chord.
+        for n in &notes_on {
+            let Some(chord) = chord_of(&chords, n, now_hop) else { continue };
+            let Some(&(m, x0, x1)) = keys.iter().find(|k| k.0 == n.midi) else { continue };
+            let x = kb.left() + (x0 + x1) * 0.5 * unit;
+            let y = if is_black_key(m) { kb.top() + kb.height() * 0.48 } else { kb.bottom() - kb.height() * 0.15 };
+            painter.circle(pos2(x, y), (unit * 0.16).clamp(1.5, 4.0), theme.notes[chord.root].c32(), Stroke::new(1.0, theme.colors.background.c32()));
+        }
+        // Speed readout briefly after scrolling.
+        let changed: Option<f64> = ui.data(|d| d.get_temp(resp.id.with("roll_changed")));
+        if let Some(t) = changed
+            && ui.input(|i| i.time) - t < 1.5
         {
-            let tones: Vec<usize> = chord.tones().collect();
-            for &(m, x0, x1) in &keys {
-                if !tones.contains(&(m.rem_euclid(12) as usize)) {
-                    continue;
-                }
-                let x = kb.left() + (x0 + x1) * 0.5 * unit;
-                let y = if is_black_key(m) { kb.top() + kb.height() * 0.48 } else { kb.bottom() - kb.height() * 0.15 };
-                let col = theme.notes[chord.root].c32();
-                painter.circle(pos2(x, y), (unit * 0.16).clamp(1.5, 4.0), col, Stroke::new(1.0, theme.colors.background.c32()));
-            }
+            painter.text(
+                rect.left_top() + egui::vec2(6.0, 4.0),
+                egui::Align2::LEFT_TOP,
+                format!("Roll {:.2} s", self.roll_secs),
+                egui::FontId::proportional(theme.style.font_size * 0.8),
+                theme.colors.text_dim.c32(),
+            );
         }
         resp
     }
+}
+
+/// The chord a note belongs to: the chord it overlaps most whose notes include the note's.
+fn chord_of(chords: &[(u64, u64, crate::chords::Chord)], n: &crate::music::NoteEvent, now: f64) -> Option<crate::chords::Chord> {
+    let (s, e) = (n.start_hop as f64, n.end_hop.map_or(now, |e| e as f64));
+    chords
+        .iter()
+        .filter(|c| (c.0 as f64) < e && (c.1 as f64) > s)
+        .max_by(|a, b| {
+            let ov = |c: &&(u64, u64, crate::chords::Chord)| e.min(c.1 as f64) - s.max(c.0 as f64);
+            ov(a).total_cmp(&ov(b))
+        })
+        .map(|c| c.2)
+        .filter(|c| c.tones().any(|t| t == n.midi.rem_euclid(12) as usize))
 }
 
 /// Steadier notes for display: join same-pitch (and same-part) notes separated by small gaps,
@@ -519,6 +538,10 @@ fn note_color(color_by: NoteColor, n: &crate::music::NoteEvent, theme: &crate::t
 impl Piano {
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("Piano");
+        if self.mode == Mode::Notes {
+            slider(ui, "Speed (roll length)", &mut self.roll_secs, 0.5..=20.0, " s", 0.25)
+                .on_hover_text("How much time the roll shows. Shorter = notes move faster. You can also scroll over the roll.");
+        }
         super::choice(ui, "Show", &mut self.mode, &[(Mode::Notes, "Detected notes + roll"), (Mode::Spectrum, "Spectrum on keys")]);
         if self.mode == Mode::Notes {
             ui.label("Deep mode parts");
@@ -533,10 +556,11 @@ impl Piano {
             ui.checkbox(&mut self.show_bass, "  Bass");
             ui.checkbox(&mut self.show_other, "  Other instruments");
             choice(ui, "Color by", &mut self.color_by, &[(NoteColor::Note, "Note (C, C#, …)"), (NoteColor::Part, "Part (vocals / bass / other)")]);
-            slider(ui, "  Roll length", &mut self.roll_secs, 0.5..=20.0, " s", 0.5).on_hover_text("Shorter = notes move faster.");
             ui.checkbox(&mut self.show_chords, "Chords");
             ui.add_enabled_ui(self.show_chords, |ui| {
                 ui.checkbox(&mut self.rich_chords, "  7th, dim and sus chords");
+                ui.add_enabled(self.color_by == NoteColor::Part, egui::Checkbox::new(&mut self.chord_note_color, "  Chord notes in the chord's color"))
+                    .on_hover_text("With Color by: Part, notes that belong to the current chord get the chord's color.");
                 slider(ui, "  Chord steadiness", &mut self.chord_stickiness, 0.0..=0.5, "", 0.01)
                     .on_hover_text("Higher = chords change less often (passing notes ignored).");
             });

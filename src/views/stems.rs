@@ -98,9 +98,29 @@ impl Stems {
 
         let painter = ui.painter_at(rect);
         let font = FontId::proportional(theme.style.font_size * 0.8);
+        let small = FontId::proportional(theme.style.font_size * 0.65);
+        let hearing = cx.analysis.lock().hear;
         for (lane, &(s, name)) in LANES.iter().enumerate() {
             let y = rect.top() + rect.height() * (lane as f32 + 0.5) / 4.0;
-            painter.text(pos2(rect.left() + 2.0, y), Align2::LEFT_CENTER, name, font.clone(), self.c32(s, theme));
+            painter.text(pos2(rect.left() + 2.0, y - font.size * 0.55), Align2::LEFT_CENTER, name, font.clone(), self.c32(s, theme));
+            // "hear" switch: listen to just this stem (click again for the mix).
+            let on = hearing == Some(s);
+            let pill = egui::Rect::from_min_size(pos2(rect.left() + 2.0, y + 1.0), egui::vec2(label_w - 8.0, small.size + 4.0));
+            let r = ui.interact(pill, ui.scope_id().with(("hear", s)), Sense::click()).on_hover_text(format!(
+                "Hear only the {} (Deep mode). Click again for the full mix.",
+                name.to_lowercase()
+            ));
+            let col = self.c32(s, theme);
+            if on {
+                painter.rect_filled(pill, pill.height() * 0.5, col.gamma_multiply(0.85));
+            } else {
+                painter.rect_stroke(pill, pill.height() * 0.5, egui::Stroke::new(1.0, col.gamma_multiply(if r.hovered() { 0.9 } else { 0.45 })), egui::StrokeKind::Inside);
+            }
+            let text_col = if on { theme.colors.background.c32() } else { col };
+            painter.text(pill.center(), Align2::CENTER_CENTER, if on { "hearing" } else { "hear" }, small.clone(), text_col);
+            if r.clicked() && available {
+                cx.analysis.lock().hear = if on { None } else { Some(s) };
+            }
         }
         if !available {
             painter.text(

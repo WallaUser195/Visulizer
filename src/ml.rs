@@ -53,7 +53,7 @@ pub struct DeepTempo {
 
 impl DeepTempo {
     pub fn bpm(&self) -> f32 {
-        if self.period > 0.0 { (60.0 * crate::audio::DEEP_RATE as f64 / self.period) as f32 } else { 0.0 }
+        if self.period > 0.0 { crate::music::snap_bpm((60.0 * crate::audio::DEEP_RATE as f64 / self.period) as f32) } else { 0.0 }
     }
 
     fn update(&mut self, beats: &[(u64, bool)]) {
@@ -76,7 +76,15 @@ impl DeepTempo {
         } else {
             bar.map_or(4, |b| ((b / ibi).round() as u32).clamp(2, 8))
         };
-        let period = bar.map_or(ibi, |b| b / bpb as f64);
+        let mut period = bar.map_or(ibi, |b| b / bpb as f64);
+        // Keep within 60–180 BPM: very fast readings are shown at half time.
+        let rate_f = crate::audio::DEEP_RATE as f64;
+        while 60.0 * rate_f / period > 180.0 {
+            period *= 2.0;
+        }
+        while 60.0 * rate_f / period < 60.0 {
+            period /= 2.0;
+        }
         let near = |a: f64, b: f64, tol: f64| (a / b - 1.0).abs() < tol;
         if !self.locked {
             if self.candidate > 0.0 && near(period, self.candidate, 0.04) {
@@ -124,6 +132,8 @@ pub struct DeepShared {
     pub stems_end: u64,
     /// Vocal pitch every 10 ms: (frame, f0 Hz or 0, confidence).
     pub vocals: VecDeque<(u64, f32, f32)>,
+    /// Bass pitch every 10 ms (from the bass stem), same layout.
+    pub bass: VecDeque<(u64, f32, f32)>,
     pub notes: Vec<DeepNote>,
     /// (frame, is downbeat)
     pub beats: Vec<(u64, bool)>,
@@ -314,11 +324,11 @@ fn read_results(stdout: impl Read, shared: Arc<Mutex<AnalysisShared>>) {
                     *next = start + frames as u64;
                 }
             }
-            "vocals" => {
+            kind @ ("vocals" | "bass") => {
                 let (start, hop) = (num("start"), num("hop").max(1));
                 let (f0, conf) = (floats("f0"), floats("conf"));
                 let mut s = shared.lock();
-                let v = &mut s.deep.vocals;
+                let v = if kind == "vocals" { &mut s.deep.vocals } else { &mut s.deep.bass };
                 while v.back().is_some_and(|x| x.0 >= start) {
                     v.pop_back();
                 }

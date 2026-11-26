@@ -86,6 +86,8 @@ struct OutData {
     base: Arc<AtomicU64>,
     analysis: Arc<Mutex<AnalysisShared>>,
     scratch: Vec<[f32; 2]>,
+    /// Fill level for the UI's loading bar, per mille (1000 = playing).
+    fill: Arc<AtomicU32>,
 }
 
 pub struct Deep {
@@ -156,7 +158,9 @@ pub fn start(
     analysis_tx: &crossbeam_channel::Sender<AnalysisMsg>,
     out_target: Option<String>,
     analysis: Arc<Mutex<AnalysisShared>>,
+    fill: Arc<AtomicU32>,
 ) -> Result<Deep> {
+    fill.store(0, Ordering::Relaxed);
     let line = Rc::new(RefCell::new(DelayLine { buf: VecDeque::new(), delay: ((delay_secs * RATE as f32) as usize).max(MIN_DELAY), next_seq: 0 }));
     let monitor = Rc::new(Cell::new(None));
     let base = Arc::new(AtomicU64::new(u64::MAX));
@@ -220,7 +224,7 @@ pub fn start(
     }
     let out = pw::stream::StreamRc::new(core.clone(), OUT_NAME, out_props)?;
     let out_listener = out
-        .add_local_listener_with_user_data(OutData { line: line.clone(), monitor: monitor.clone(), base, analysis, scratch: Vec::new() })
+        .add_local_listener_with_user_data(OutData { line: line.clone(), monitor: monitor.clone(), base, analysis, scratch: Vec::new(), fill })
         .process(|stream, d| {
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
             let requested = buffer.requested() as usize;
@@ -233,6 +237,13 @@ pub fn start(
                     slice[8 * i..8 * i + 4].copy_from_slice(&f[0].to_le_bytes());
                     slice[8 * i + 4..8 * i + 8].copy_from_slice(&f[1].to_le_bytes());
                 });
+                let fill = if first.is_some() {
+                    1000
+                } else {
+                    let line = d.line.borrow();
+                    (line.buf.len() as f32 / (line.delay + n) as f32 * 999.0) as u32
+                };
+                d.fill.store(fill, Ordering::Relaxed);
                 // Debug listening: replace the mix with one stem, sample-aligned via the
                 // analysis frame index. Falls back to the mix where the stem isn't ready.
                 let base = d.base.load(Ordering::Acquire);

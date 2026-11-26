@@ -155,6 +155,9 @@ pub struct AnalysisShared {
     pub track_change: Option<crate::nowplaying::Track>,
     /// Deep mode model results (stems, vocal pitch, notes, beats).
     pub deep: crate::ml::DeepShared,
+    /// Deep mode: the stem to hear instead of the mix (set by the Stems view; the app passes
+    /// it on to the audio routing).
+    pub hear: Option<usize>,
     /// Deep mode: captured audio is forwarded to the model worker through this.
     pub ml_tx: Option<crossbeam_channel::Sender<(u64, Vec<[f32; 2]>)>>,
     /// Remembered loudness of the current song (from the track cache), used by auto gain
@@ -179,6 +182,7 @@ impl AnalysisShared {
             music: Default::default(),
             track_change: None,
             deep: Default::default(),
+            hear: None,
             ml_tx: None,
             lufs_hint: None,
             ring: Vec::new(),

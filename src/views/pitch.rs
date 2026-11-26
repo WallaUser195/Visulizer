@@ -14,10 +14,13 @@ use crate::gpu::{Layer, SceneCallback, size_px};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
-    /// Predominant melody, center-weighted (usually the vocal).
-    Melody,
-    /// Bass line.
+    /// The singer (Deep: pitch of the vocal stem; otherwise the mix's center melody).
+    #[serde(alias = "Melody")]
+    Vocals,
+    /// Bass line (Deep: pitch of the bass stem).
     Bass,
+    /// Lead melody of the instruments (Deep: the highest instrument note at each moment).
+    Lead,
     /// Whole-mix single-pitch detector: for a solo voice or instrument.
     Solo,
 }
@@ -26,6 +29,10 @@ pub enum Source {
 #[serde(default)]
 pub struct PitchView {
     pub source: Source,
+    /// Fit the note range to what's being played.
+    pub auto_range: bool,
+    #[serde(skip)]
+    range: Option<(f32, f32)>,
     pub low_note: f32,
     pub high_note: f32,
     pub history_secs: f32,
@@ -47,7 +54,9 @@ pub struct PitchView {
 impl Default for PitchView {
     fn default() -> Self {
         PitchView {
-            source: Source::Melody,
+            source: Source::Vocals,
+            auto_range: true,
+            range: None,
             low_note: 36.0,
             high_note: 84.0,
             history_secs: 8.0,
@@ -70,32 +79,74 @@ impl PitchView {
         }
         let theme = cx.theme;
         let ppp = ui.ctx().pixels_per_point();
-        let (lo, hi) = (self.low_note.round(), self.high_note.round().max(self.low_note.round() + 6.0));
+        let (mut lo, mut hi) = (self.low_note.round(), self.high_note.round().max(self.low_note.round() + 6.0));
         // `ahead`: pitch just after now. Deep mode already knows it (the audio is delayed), so
         // note decisions near "now" can use it instead of guessing.
         let (pitches, ahead, hop_rate) = {
             let a = cx.analysis.lock();
             let m = &a.music;
             let n = (self.history_secs * m.hop_rate) as usize;
-            let src = match self.source {
-                Source::Melody => &m.melody,
-                Source::Bass => &m.bass,
-                Source::Solo => &m.pitch,
-            };
             let now_frame = a.now_frame();
-            // Deep mode: the vocal pitch model on the separated vocal stem (100 values/s).
-            if self.source == Source::Melody && a.delay_frames > 0 && a.deep.covers(now_frame) && !a.deep.vocals.is_empty() {
-                let n = (self.history_secs * 100.0) as usize;
+            let deep = a.delay_frames > 0 && a.deep.covers(now_frame);
+            let lookahead = now_frame + crate::audio::DEEP_RATE as u64 / 2;
+            // A 10 ms pitch line from Deep mode: heard part and the part just ahead.
+            let line = |v: &std::collections::VecDeque<(u64, f32, f32)>| -> (Vec<Pitch>, Vec<Pitch>, f32) {
                 let to_pitch = |&(_, f0, c): &(u64, f32, f32)| Pitch { f0, confidence: c };
-                let heard: Vec<Pitch> = a.deep.vocals.iter().filter(|v| v.0 <= now_frame).map(to_pitch).collect();
-                let lookahead = now_frame + crate::audio::DEEP_RATE as u64 / 2;
-                let ahead: Vec<Pitch> = a.deep.vocals.iter().filter(|v| v.0 > now_frame && v.0 <= lookahead).map(to_pitch).collect();
+                let heard: Vec<Pitch> = v.iter().filter(|p| p.0 <= now_frame).map(to_pitch).collect();
+                let ahead: Vec<Pitch> = v.iter().filter(|p| p.0 > now_frame && p.0 <= lookahead).map(to_pitch).collect();
+                let n = (self.history_secs * 100.0) as usize;
                 (heard[heard.len().saturating_sub(n)..].to_vec(), ahead, 100.0)
-            } else {
-                let p: Vec<_> = m.recent(src, a.now_hop(), n);
-                (p, Vec::new(), m.hop_rate.max(1.0))
+            };
+            match self.source {
+                Source::Vocals if deep && !a.deep.vocals.is_empty() => line(&a.deep.vocals),
+                Source::Bass if deep && !a.deep.bass.is_empty() => line(&a.deep.bass),
+                Source::Lead if deep => {
+                    // Skyline: the highest instrument note sounding at each 10 ms step.
+                    let step = crate::audio::DEEP_RATE as u64 / 100;
+                    let n = (self.history_secs * 100.0) as u64;
+                    let notes: Vec<_> = a.deep.notes.iter().filter(|x| x.stem == crate::ml::STEM_OTHER).collect();
+                    let at = |f: u64| -> Pitch {
+                        notes
+                            .iter()
+                            .filter(|x| x.start <= f && x.end > f)
+                            .max_by_key(|x| x.midi)
+                            .map_or(Pitch::default(), |x| Pitch { f0: super::midi_to_hz(x.midi as f32), confidence: x.amp.max(0.5) })
+                    };
+                    let heard = (0..n).rev().filter_map(|k| now_frame.checked_sub(k * step)).map(at).collect();
+                    let ahead = (1..=50).map(|k| at(now_frame + k * step)).collect();
+                    (heard, ahead, 100.0)
+                }
+                _ => {
+                    let src = match self.source {
+                        Source::Vocals | Source::Lead => &m.melody,
+                        Source::Bass => &m.bass,
+                        Source::Solo => &m.pitch,
+                    };
+                    (m.recent(src, a.now_hop(), n), Vec::new(), m.hop_rate.max(1.0))
+                }
             }
         };
+
+        // Auto range: follow the notes being played (at least an octave, eased).
+        if self.auto_range {
+            let voiced: Vec<f32> = pitches.iter().filter(|p| p.f0 > 0.0 && p.confidence >= self.min_confidence).map(|p| hz_to_midi(p.f0)).collect();
+            if voiced.len() > 10 {
+                let mut v = voiced.clone();
+                v.sort_by(|a, b| a.total_cmp(b));
+                let (p5, p95) = (v[v.len() / 20], v[v.len() * 19 / 20]);
+                let (mut want_lo, mut want_hi) = ((p5 - 3.0).floor(), (p95 + 3.0).ceil());
+                if want_hi - want_lo < 13.0 {
+                    let mid = (want_lo + want_hi) / 2.0;
+                    (want_lo, want_hi) = ((mid - 6.5).floor(), (mid + 6.5).ceil());
+                }
+                let k = 1.0 - (-ui.input(|i| i.stable_dt).clamp(0.0, 0.1) / 1.5).exp();
+                let (cl, ch) = self.range.unwrap_or((want_lo, want_hi));
+                self.range = Some((cl + (want_lo - cl) * k, ch + (want_hi - ch) * k));
+            }
+            if let Some((l, h)) = self.range {
+                (lo, hi) = (l.round(), h.round().max(l.round() + 6.0));
+            }
+        }
 
         // Piano-roll background: darker rows for black keys, labels on C.
         let label_w = theme.style.font_size * 2.2;
@@ -221,8 +272,14 @@ impl PitchView {
             ui,
             "Follow",
             &mut self.source,
-            &[(Source::Melody, "Melody / vocals (Deep: vocal stem)"), (Source::Bass, "Bass line"), (Source::Solo, "Solo instrument / voice")],
+            &[
+                (Source::Vocals, "Vocals"),
+                (Source::Bass, "Bass line"),
+                (Source::Lead, "Lead melody (instruments)"),
+                (Source::Solo, "Solo instrument / voice (whole mix)"),
+            ],
         );
+        ui.checkbox(&mut self.auto_range, "Auto range").on_hover_text("Fit the note range to what's being played.");
         slider(ui, "Lowest note", &mut self.low_note, 24.0..=72.0, "", 1.0).on_hover_text(note_name(self.low_note.round() as i32));
         slider(ui, "Highest note", &mut self.high_note, 48.0..=96.0, "", 1.0).on_hover_text(note_name(self.high_note.round() as i32));
         slider(ui, "History", &mut self.history_secs, 2.0..=30.0, " s", 1.0);
