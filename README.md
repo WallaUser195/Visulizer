@@ -36,6 +36,15 @@ Musical views: **Piano** (spectrum on a keyboard, keys lit in note colors) · **
 **Beat & tempo** (BPM, beat pulse, bar position) · **Drums** (kick / snare / hi-hat lanes, or a
 falling "highway"). The oscilloscope's **Pitch lock** trigger freezes sustained notes in place.
 
+**Deep mode only:** Pitch, Drums, Stems and the Piano's notes/piano roll show a placeholder while
+Deep mode is off (the live guesses weren't reliable enough); the Piano's **Spectrum on keys** and
+everything else, tempo included, work without it. Stem choices under **Listen to** are grayed out
+while Deep is off.
+
+**Tempo:** the Beat view's **Slowest / Fastest tempo** set the range the BPM is shown in (default
+60–180): a fast song can read as half time, or the other way round, and the pulse and bar dots
+follow. **Also show** puts the half-time and/or double-time reading beside the number.
+
 **Song awareness:** the top bar shows what Spotify is playing (via MPRIS). Each new song resets
 tempo, key, beats and loudness, and what was learned about a song (tempo, key, loudness) is
 remembered in `~/.cache/visualizer/tracks.json`, so replays start right from the first second.
@@ -43,10 +52,8 @@ remembered in `~/.cache/visualizer/tracks.json`, so replays start right from the
 **How the guessing works:** the sound is first split into a tonal part and a percussive part
 (harmonic/percussive separation). Drums and tempo use the percussive part; key, notes and pitch use
 the tonal part. Kicks are confirmed only if their low end dies away quickly (bass notes ring on);
-**Kick strictness** in the Drums settings tunes that. The Piano detects notes by their harmonic
-series (overtones aren't counted as notes) and draws a piano roll; **Note sensitivity** tunes it.
-The Pitch view can follow the **Melody** (center-panned, vocal range), the **Bass**, or a **Solo**
-instrument.
+**Kick strictness** in the Drums settings tunes that. Tempo, key and chroma come from the
+live analysis; notes and pitch come from Deep mode's models.
 
 Musical analysis is approximate: tempo needs a few seconds to lock on, the bar's first beat is a
 guess, pitch follows the most periodic sound (often bass or vocal), and drum lanes can mistake
@@ -110,7 +117,8 @@ must be before a point is drawn; with the vocal stem, very low values (~0.01–0
 
 **Choosing what's shown where (Deep mode):**
 - **Piano** (Notes mode): switch the **Vocals**, **Bass**, **Guitar**, **Piano** and **Other
-  instruments** parts on or off, take vocal notes from the vocal pitch tracker (most accurate) or the note model, and
+  instruments** parts on or off (with Color by: Part, parts playing the same note at once split
+  the note's column and the key into one stripe each), take vocal notes from the vocal pitch tracker (most accurate) or the note model, and
   **Color by** note or by part (part colors are the theme's `[stems]` colors).
 - **Spectrum**, **Spectrogram**, **Oscilloscope** and the Piano's spectrum mode have **Listen to**:
   the whole mix, or just the vocals, drums, bass, guitar, piano or other instruments.

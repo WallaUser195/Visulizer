@@ -162,6 +162,8 @@ pub struct MusicShared {
     pub kick_strictness: f32,
     /// Note detection sensitivity (1 = default; higher finds quieter notes, and more mistakes).
     pub note_sensitivity: f32,
+    /// Run live note and melody detection (set by the app; off when no view uses it).
+    pub notes_enabled: bool,
 }
 
 impl MusicShared {
@@ -261,6 +263,7 @@ pub struct MusicAnalyzer {
     sensitivity: [f32; 3],
     kick_strictness: f32,
     note_sensitivity: f32,
+    notes_enabled: bool,
     hpss_short: Hpss,
     hpss_long: Hpss,
     /// (energy, centroid) of 35–200 Hz for recent hops, newest last.
@@ -527,7 +530,7 @@ impl MusicAnalyzer {
         let onset_fft = planner.plan_fft_forward(ONSET_FFT);
         let chroma_fft = planner.plan_fft_forward(CHROMA_FFT);
         let scratch_len = onset_fft.get_inplace_scratch_len().max(chroma_fft.get_inplace_scratch_len());
-        *shared = MusicShared { hop_rate, base_frame, drum_sensitivity: [1.0; 3], kick_strictness: 4.0, note_sensitivity: 1.0, ..Default::default() };
+        *shared = MusicShared { hop_rate, base_frame, drum_sensitivity: [1.0; 3], kick_strictness: 4.0, note_sensitivity: 1.0, notes_enabled: true, ..Default::default() };
         MusicAnalyzer {
             rate,
             hop_rate,
@@ -552,6 +555,7 @@ impl MusicAnalyzer {
             sensitivity: [1.0; 3],
             kick_strictness: 4.0,
             note_sensitivity: 1.0,
+            notes_enabled: true,
             // ~180 ms of history × ~400 Hz across for the 2048 FFT; ~190 ms × ~100 Hz for 8192.
             hpss_short: Hpss::new(17, 17),
             hpss_long: Hpss::new(9, 17),
@@ -766,26 +770,31 @@ impl MusicAnalyzer {
         // ---- Notes, melody and bass from the harmonic spectrum ----
         let harmonic: Vec<f32> = cm.iter().zip(&cpmask).map(|(m, p)| m * (1.0 - p)).collect();
         // Adaptive floor: ignore anything far below the recent loudest notes.
-        let mut work = harmonic.clone();
-        let sens = self.note_sensitivity.clamp(0.25, 4.0);
-        let detected = detect_notes(&mut work, cbin, 28, 96, 6, self.note_floor.max(2e-3) / sens, 0.3 / sens);
-        let top = detected.first().map_or(0.0, |d| d.1);
-        let kf = 1.0 / (5.0 * self.hop_rate);
-        self.note_floor = (self.note_floor * (1.0 - kf)).max(top * 0.12);
-        let (notes_on, notes_done) = self.notes.update(&detected, hop_index, self.hop_rate);
+        let (notes_on, notes_done, melody) = if self.notes_enabled {
+            let mut work = harmonic.clone();
+            let sens = self.note_sensitivity.clamp(0.25, 4.0);
+            let detected = detect_notes(&mut work, cbin, 28, 96, 6, self.note_floor.max(2e-3) / sens, 0.3 / sens);
+            let top = detected.first().map_or(0.0, |d| d.1);
+            let kf = 1.0 / (5.0 * self.hop_rate);
+            self.note_floor = (self.note_floor * (1.0 - kf)).max(top * 0.12);
+            let (notes_on, notes_done) = self.notes.update(&detected, hop_index, self.hop_rate);
+            // Melody: weight toward center-panned sound (where vocals almost always sit).
+            let side = self.spectrum_of(CHROMA_FFT, true);
+            let centered: Vec<f32> = harmonic
+                .iter()
+                .zip(&side)
+                .zip(&cm)
+                .map(|((h, s), m)| {
+                    let c = (1.0 - s / (m + 1e-9)).clamp(0.0, 1.0);
+                    h * c * c
+                })
+                .collect();
+            (notes_on, notes_done, self.melody.track(&centered, cbin, self.hop_rate))
+        } else {
+            (Vec::new(), Vec::new(), Pitch::default())
+        };
+        // The bass line also drives the oscilloscope's pitch lock, so it always runs.
         let bass_pitch = self.bass_line.track(&harmonic, cbin, self.hop_rate);
-        // Melody: weight toward center-panned sound (where vocals almost always sit).
-        let side = self.spectrum_of(CHROMA_FFT, true);
-        let centered: Vec<f32> = harmonic
-            .iter()
-            .zip(&side)
-            .zip(&cm)
-            .map(|((h, s), m)| {
-                let c = (1.0 - s / (m + 1e-9)).clamp(0.0, 1.0);
-                h * c * c
-            })
-            .collect();
-        let melody = self.melody.track(&centered, cbin, self.hop_rate);
 
         // ---- Pitch (YIN on the downsampled signal) ----
         let pitch = self.yin();
@@ -798,10 +807,12 @@ impl MusicAnalyzer {
         let mut sensitivity = self.sensitivity;
         let mut strictness = self.kick_strictness;
         let mut note_sens = self.note_sensitivity;
+        let mut notes_enabled = self.notes_enabled;
         publish(&mut |s: &mut MusicShared| {
             sensitivity = s.drum_sensitivity;
             strictness = s.kick_strictness;
             note_sens = s.note_sensitivity;
+            notes_enabled = s.notes_enabled;
             let cap = s.history_len();
             s.hops = hop_index + 1;
             push(&mut s.onset, flux, cap);
@@ -832,6 +843,7 @@ impl MusicAnalyzer {
         self.sensitivity = sensitivity;
         self.kick_strictness = strictness;
         self.note_sensitivity = note_sens;
+        self.notes_enabled = notes_enabled;
     }
 
     /// A new song started: forget song-level state (tempo, key, beats). `seed` is what we

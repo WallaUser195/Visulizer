@@ -658,9 +658,13 @@ impl eframe::App for VizApp {
         ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, c.grid.c32()));
 
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(c.panel.c32())).show(ui, |ui| {
+            let deep_on = self.deep.is_some();
+            crate::views::set_deep_on(ui.ctx(), deep_on);
             let auto_gain_db = {
                 let mut a = self.analysis.shared.lock();
                 a.auto_gain_cfg = self.config.auto_gain.clone();
+                // Live note and melody detection only feeds views that need Deep mode now.
+                a.music.notes_enabled = deep_on;
                 a.auto_gain_db
             };
             let cx = ViewCtx { theme: &self.themes.current, analysis: &self.analysis.shared, auto_gain_db };

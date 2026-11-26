@@ -53,8 +53,6 @@ pub struct Piano {
     pub source: AudioSource,
     /// Piano-roll history shown above the keys (Notes mode).
     pub roll_secs: f32,
-    /// Note detection sensitivity (Notes mode).
-    pub note_sensitivity: f32,
     /// Join same-pitch notes separated by less than this (ms): steadier roll.
     pub merge_gap_ms: f32,
     /// Drop notes shorter than this (ms).
@@ -97,7 +95,6 @@ impl Default for Piano {
             color_by: NoteColor::Note,
             source: AudioSource::Mix,
             roll_secs: 3.0,
-            note_sensitivity: 1.0,
             merge_gap_ms: 150.0,
             min_note_ms: 100.0,
             show_chords: true,
@@ -189,10 +186,7 @@ impl Piano {
         let mut now = vec![self.db_min - 1.0; n_keys];
         // Notes mode: detected notes (and their recent history for the roll).
         let (notes_on, history, now_hop, hop_rate, chords) = {
-            let mut a = cx.analysis.lock();
-            if self.mode == Mode::Notes {
-                a.music.note_sensitivity = self.note_sensitivity;
-            }
+            let a = cx.analysis.lock();
             let m = &a.music;
             let span = (self.roll_secs * m.hop_rate) as u64;
             let now = a.now_hop();
@@ -362,21 +356,29 @@ impl Piano {
             let size = size_px(bars_rect, ppp);
             let span = (self.roll_secs * hop_rate) as f64;
             let key_x = |m: i32| keys.iter().find(|k| k.0 == m).map(|&(_, x0, x1)| (x0 / whites, x1 / whites));
-            let bars = history
-                .iter()
-                .chain(notes_on.iter())
-                .filter_map(|n| {
-                    let (x0, x1) = key_x(n.midi)?;
-                    let end = n.end_hop.map_or(now_hop, |e| e as f64);
-                    let y0 = -1.0 + 2.0 * ((now_hop - end) / span) as f32;
-                    let y1 = -1.0 + 2.0 * ((now_hop - n.start_hop as f64) / span) as f32;
+            let all: Vec<crate::music::NoteEvent> = history.iter().chain(notes_on.iter()).copied().collect();
+            // Color by part: where parts play the same note at once, split the note's column so
+            // each part keeps its own color.
+            let bars = split_parts(&all, now_hop, color_by == NoteColor::Part)
+                .into_iter()
+                .filter_map(|seg| {
+                    let n = &all[seg.note];
+                    let (k0, k1) = key_x(n.midi)?;
+                    let pad = 0.08 * (k1 - k0);
+                    let w = (k1 - k0 - 2.0 * pad) / seg.count as f32;
+                    let x0 = k0 + pad + w * seg.slice as f32;
+                    let y0 = -1.0 + 2.0 * ((now_hop - seg.end) / span) as f32;
+                    let y1 = -1.0 + 2.0 * ((now_hop - seg.start) / span) as f32;
                     let mut c = match chord_of(&chords, n, now_hop) {
                         Some(ch) if chord_color => theme.notes[ch.root].f32(),
                         _ => note_color(color_by, n, theme).f32(),
                     };
                     c[3] *= 0.45 + 0.55 * n.strength.clamp(0.0, 1.0);
-                    let pad = 0.08 * (x1 - x0);
-                    Some(Bar { rect: [-1.0 + 2.0 * (x0 + pad), y0, -1.0 + 2.0 * (x1 - pad), y1.max(y0 + 2.0 / size[1] as f32)], color: c })
+                    // A hairline between split slices keeps the parts apart.
+                    let gap = if seg.count > 1 { 0.06 * w } else { 0.0 };
+                    let x1 = x0 + w - gap;
+                    let x0 = x0 + if seg.slice > 0 { gap } else { 0.0 };
+                    Some(Bar { rect: [-1.0 + 2.0 * x0, y0, -1.0 + 2.0 * x1, y1.max(y0 + 2.0 / size[1] as f32)], color: c })
                 })
                 .collect();
             let layers = vec![Layer::Bars(BarBatch { bars, gradient: theme.spectrum.gradient.clone(), y_range: [-1.0, 1.0], opacity: 1.0 })];
@@ -457,7 +459,31 @@ impl Piano {
                 };
                 let base = if black { theme.piano.black.c32() } else { theme.piano.white.c32() };
                 let radius = (unit * 0.15).min(3.0);
-                painter.rect(r, radius, lit(base, m, t_of(rt.level[i])), outline, egui::StrokeKind::Inside);
+                // Color by part with several parts on this key: one stripe per part.
+                let mut parts: Vec<(usize, f32)> = Vec::new();
+                if mode == Mode::Notes && color_by == NoteColor::Part {
+                    for n in notes_on.iter().filter(|n| n.midi == m) {
+                        let st = n.stem.unwrap_or(usize::MAX);
+                        match parts.iter_mut().find(|p| p.0 == st) {
+                            Some(p) => p.1 = p.1.max(n.strength),
+                            None => parts.push((st, n.strength)),
+                        }
+                    }
+                    parts.sort_by_key(|p| p.0);
+                }
+                if parts.len() > 1 {
+                    painter.rect(r, radius, base, outline, egui::StrokeKind::Inside);
+                    let t = t_of(rt.level[i]).powf(1.6);
+                    let inner = r.shrink(1.0);
+                    let w = inner.width() / parts.len() as f32;
+                    for (k, &(st, _)) in parts.iter().enumerate() {
+                        let col = if st == usize::MAX { theme.notes[m.rem_euclid(12) as usize] } else { theme.stems.color(st) };
+                        let stripe = Rect::from_min_max(pos2(inner.left() + w * k as f32, inner.top()), pos2(inner.left() + w * (k + 1) as f32, inner.bottom()));
+                        painter.rect_filled(stripe, 0.0, base.lerp_to_gamma(col.c32(), t));
+                    }
+                } else {
+                    painter.rect(r, radius, lit(base, m, t_of(rt.level[i])), outline, egui::StrokeKind::Inside);
+                }
                 if self.show_labels && m.rem_euclid(12) == 0 {
                     painter.text(
                         pos2(r.center().x, rect.bottom()),
@@ -492,6 +518,72 @@ impl Piano {
         }
         resp
     }
+}
+
+/// A piece of a roll note: `[start, end)` in hops, drawn in column `slice` of `count`.
+struct Segment {
+    note: usize,
+    start: f64,
+    end: f64,
+    slice: usize,
+    count: usize,
+}
+
+/// Cut notes into segments. With `split`, where notes of different parts (stems) sound on the
+/// same key at once, each part gets its own column of the key for that stretch.
+fn split_parts(notes: &[crate::music::NoteEvent], now: f64, split: bool) -> Vec<Segment> {
+    let end_of = |n: &crate::music::NoteEvent| n.end_hop.map_or(now, |e| e as f64);
+    let whole = |i: usize, n: &crate::music::NoteEvent| Segment { note: i, start: n.start_hop as f64, end: end_of(n), slice: 0, count: 1 };
+    if !split {
+        return notes.iter().enumerate().map(|(i, n)| whole(i, n)).collect();
+    }
+    let mut out = Vec::with_capacity(notes.len());
+    let mut by_key: std::collections::BTreeMap<i32, Vec<usize>> = Default::default();
+    for (i, n) in notes.iter().enumerate() {
+        by_key.entry(n.midi).or_default().push(i);
+    }
+    for idx in by_key.values() {
+        let parts = |ids: &[usize]| {
+            let mut p: Vec<Option<usize>> = ids.iter().map(|&i| notes[i].stem).collect();
+            p.sort();
+            p.dedup();
+            p
+        };
+        if idx.len() == 1 || parts(idx).len() == 1 {
+            out.extend(idx.iter().map(|&i| whole(i, &notes[i])));
+            continue;
+        }
+        // Elementary intervals between all note starts and ends on this key.
+        let mut cuts: Vec<f64> = idx.iter().flat_map(|&i| [notes[i].start_hop as f64, end_of(&notes[i])]).collect();
+        cuts.sort_by(|a, b| a.total_cmp(b));
+        cuts.dedup();
+        let first = out.len();
+        for w in cuts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let active: Vec<usize> = idx.iter().copied().filter(|&i| notes[i].start_hop as f64 <= a && end_of(&notes[i]) >= b).collect();
+            let p = parts(&active);
+            for &i in &active {
+                let slice = p.iter().position(|s| *s == notes[i].stem).unwrap_or(0);
+                // Continue the note's previous piece when the split didn't change.
+                if let Some(prev) = out[first..].iter_mut().rev().find(|s| s.note == i)
+                    && prev.end == a
+                    && prev.slice == slice
+                    && prev.count == p.len()
+                {
+                    prev.end = b;
+                    continue;
+                }
+                out.push(Segment { note: i, start: a, end: b, slice, count: p.len() });
+            }
+        }
+        // Notes with no length yet (just started) still get drawn.
+        for &i in idx {
+            if !out[first..].iter().any(|s| s.note == i) {
+                out.push(whole(i, &notes[i]));
+            }
+        }
+    }
+    out
 }
 
 /// The chord a note belongs to: the chord it overlaps most whose notes include the note's.
@@ -551,33 +643,34 @@ impl Piano {
         }
         super::choice(ui, "Show", &mut self.mode, &[(Mode::Notes, "Detected notes + roll"), (Mode::Spectrum, "Spectrum on keys")]);
         if self.mode == Mode::Notes {
-            ui.label("Deep mode parts");
-            ui.checkbox(&mut self.show_vocals, "  Vocals");
-            ui.add_enabled_ui(self.show_vocals, |ui| {
-                choice(ui, "    Vocal notes from", &mut self.vocal_notes, &[(VocalNotes::Pitch, "Vocal pitch (most accurate)"), (VocalNotes::Model, "Note model")]);
-                if self.vocal_notes == VocalNotes::Pitch {
-                    slider(ui, "    Vocal confidence", &mut self.vocal_confidence, 0.0..=1.0, "", 0.01)
-                        .on_hover_text("How sure the vocal pitch tracker must be. Lower shows more of the singing.");
-                }
+            let deep = super::deep_on(ui.ctx());
+            ui.label(if deep { "Deep mode parts" } else { "Deep mode parts (Deep is off)" });
+            ui.add_enabled_ui(deep, |ui| {
+                ui.checkbox(&mut self.show_vocals, "  Vocals");
+                ui.add_enabled_ui(self.show_vocals, |ui| {
+                    choice(ui, "    Vocal notes from", &mut self.vocal_notes, &[(VocalNotes::Pitch, "Vocal pitch (most accurate)"), (VocalNotes::Model, "Note model")]);
+                    if self.vocal_notes == VocalNotes::Pitch {
+                        slider(ui, "    Vocal confidence", &mut self.vocal_confidence, 0.0..=1.0, "", 0.01)
+                            .on_hover_text("How sure the vocal pitch tracker must be. Lower shows more of the singing.");
+                    }
+                });
+                ui.checkbox(&mut self.show_bass, "  Bass");
+                ui.checkbox(&mut self.show_guitar, "  Guitar").on_hover_text("Needs the 6-stem model (Settings → Deep mode).");
+                ui.checkbox(&mut self.show_piano, "  Piano").on_hover_text("Needs the 6-stem model (Settings → Deep mode).");
+                ui.checkbox(&mut self.show_other, "  Other instruments");
+                choice(ui, "Color by", &mut self.color_by, &[(NoteColor::Note, "Note (C, C#, …)"), (NoteColor::Part, "Part (vocals / bass / guitar / …)")]);
+                ui.checkbox(&mut self.show_chords, "Chords");
+                ui.add_enabled_ui(self.show_chords, |ui| {
+                    ui.checkbox(&mut self.rich_chords, "  7th, dim and sus chords");
+                    ui.add_enabled(self.color_by == NoteColor::Part, egui::Checkbox::new(&mut self.chord_note_color, "  Chord notes in the chord's color"))
+                        .on_hover_text("With Color by: Part, notes that belong to the current chord get the chord's color.");
+                    slider(ui, "  Chord steadiness", &mut self.chord_stickiness, 0.0..=0.5, "", 0.01)
+                        .on_hover_text("Higher = chords change less often (passing notes ignored).");
+                });
+                slider(ui, "  Join gaps under", &mut self.merge_gap_ms, 0.0..=500.0, " ms", 10.0)
+                    .on_hover_text("Same-pitch notes with a shorter gap become one note: steadier, easier to read.");
+                slider(ui, "  Shortest note", &mut self.min_note_ms, 0.0..=400.0, " ms", 10.0).on_hover_text("Hide blips shorter than this.");
             });
-            ui.checkbox(&mut self.show_bass, "  Bass");
-            ui.checkbox(&mut self.show_guitar, "  Guitar").on_hover_text("Needs the 6-stem model (Settings → Deep mode).");
-            ui.checkbox(&mut self.show_piano, "  Piano").on_hover_text("Needs the 6-stem model (Settings → Deep mode).");
-            ui.checkbox(&mut self.show_other, "  Other instruments");
-            choice(ui, "Color by", &mut self.color_by, &[(NoteColor::Note, "Note (C, C#, …)"), (NoteColor::Part, "Part (vocals / bass / guitar / …)")]);
-            ui.checkbox(&mut self.show_chords, "Chords");
-            ui.add_enabled_ui(self.show_chords, |ui| {
-                ui.checkbox(&mut self.rich_chords, "  7th, dim and sus chords");
-                ui.add_enabled(self.color_by == NoteColor::Part, egui::Checkbox::new(&mut self.chord_note_color, "  Chord notes in the chord's color"))
-                    .on_hover_text("With Color by: Part, notes that belong to the current chord get the chord's color.");
-                slider(ui, "  Chord steadiness", &mut self.chord_stickiness, 0.0..=0.5, "", 0.01)
-                    .on_hover_text("Higher = chords change less often (passing notes ignored).");
-            });
-            slider(ui, "  Join gaps under", &mut self.merge_gap_ms, 0.0..=500.0, " ms", 10.0)
-                .on_hover_text("Same-pitch notes with a shorter gap become one note: steadier, easier to read.");
-            slider(ui, "  Shortest note", &mut self.min_note_ms, 0.0..=400.0, " ms", 10.0).on_hover_text("Hide blips shorter than this.");
-            slider(ui, "  Note sensitivity", &mut self.note_sensitivity, 0.25..=4.0, "×", 0.05)
-                .on_hover_text("Higher finds quieter notes (and more wrong ones). Lower keeps only the clearest notes.");
         }
         slider(ui, "Lowest key", &mut self.low_key, 21.0..=84.0, "", 1.0).on_hover_text(note_name(self.low_key.round() as i32));
         slider(ui, "Highest key", &mut self.high_key, 48.0..=108.0, "", 1.0).on_hover_text(note_name(self.high_key.round() as i32));
@@ -602,5 +695,27 @@ impl Piano {
         if ui.button("Reset to defaults").clicked() {
             *self = Piano::default();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::music::NoteEvent;
+
+    fn note(midi: i32, s: u64, e: u64, stem: usize) -> NoteEvent {
+        NoteEvent { midi, start_hop: s, end_hop: Some(e), strength: 1.0, stem: Some(stem) }
+    }
+
+    #[test]
+    fn overlapping_parts_split_the_key() {
+        // Vocals 0..100 and other 50..150 on the same key; bass elsewhere.
+        let notes = [note(60, 0, 100, 3), note(60, 50, 150, 2), note(40, 0, 100, 1)];
+        let segs = split_parts(&notes, 200.0, true);
+        let of = |i: usize| segs.iter().filter(|s| s.note == i).map(|s| (s.start, s.end, s.slice, s.count)).collect::<Vec<_>>();
+        assert_eq!(of(0), [(0.0, 50.0, 0, 1), (50.0, 100.0, 1, 2)]);
+        assert_eq!(of(1), [(50.0, 100.0, 0, 2), (100.0, 150.0, 0, 1)]);
+        assert_eq!(of(2), [(0.0, 100.0, 0, 1)]);
+        assert_eq!(split_parts(&notes, 200.0, false).len(), 3);
     }
 }

@@ -185,6 +185,12 @@ Notes from Phase 2:
 - [x] Router re-points a stream once if the session manager moves it right after we did; only
       a repeat counts as a conflict
 
+### v0.12 feedback round ✅
+- [x] Color by part: parts on the same note at the same time split the note (and key) into stripes
+- [x] Deep-only views (Pitch, Drums, Stems, Piano notes) show a placeholder when Deep is off; live
+      note/melody detection skipped then; stem "Listen to" options grayed out
+- [x] Beat view: configurable shown tempo range (half/double, pulse follows); half/double readout
+
 ### Phase 4 — Listening mode
 - [ ] Widget/overlay mode (transparent, borderless, always on top)
 - [ ] Beat-synced theme effects, preset switching, chord display

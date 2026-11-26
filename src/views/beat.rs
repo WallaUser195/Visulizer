@@ -3,7 +3,16 @@
 use egui::{Align2, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
-use super::{GRIP_CLEARANCE, ViewCtx, slider};
+use super::{GRIP_CLEARANCE, ViewCtx, choice, slider};
+
+/// Other readings of the tempo shown beside the main number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AltTempo {
+    Off,
+    Half,
+    Double,
+    Both,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -13,15 +22,48 @@ pub struct Beat {
     pub pulse_ms: f32,
     pub show_graph: bool,
     pub graph_secs: f32,
+    /// Shown tempo range: faster tempos are shown at half, slower at double (pulse follows).
+    pub slowest_bpm: f32,
+    pub fastest_bpm: f32,
+    /// Half / double time shown beside the main number.
+    pub alt: AltTempo,
 }
 
 impl Default for Beat {
     fn default() -> Self {
-        Beat { beats_per_bar: 4.0, pulse_ms: 250.0, show_graph: true, graph_secs: 6.0 }
+        Beat {
+            beats_per_bar: 4.0,
+            pulse_ms: 250.0,
+            show_graph: true,
+            graph_secs: 6.0,
+            slowest_bpm: 60.0,
+            fastest_bpm: 180.0,
+            alt: AltTempo::Both,
+        }
     }
 }
 
+/// Alternate readings outside this range aren't shown (nobody counts 340 BPM).
+const ALT_RANGE: std::ops::RangeInclusive<f32> = 40.0..=260.0;
+
 impl Beat {
+    /// Factor (a power of two) that brings `bpm` into the shown range.
+    fn factor(&self, bpm: f32) -> f64 {
+        if bpm <= 0.0 {
+            return 1.0;
+        }
+        let lo = self.slowest_bpm.max(20.0);
+        let hi = self.fastest_bpm.max(lo * 2.0);
+        let mut f = 1.0f32;
+        while bpm * f > hi {
+            f /= 2.0;
+        }
+        while bpm * f < lo {
+            f *= 2.0;
+        }
+        f as f64
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, cx: &ViewCtx) -> Response {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
         let theme = cx.theme;
@@ -54,15 +96,41 @@ impl Beat {
                     .or_else(|| a.deep.beats.iter().rev().find(|b| b.0 <= now_frame))
                     .map(|b| b.0 as f64);
                 if let Some(anchor) = anchor {
-                    let p = dt.period;
+                    let f = self.factor(dt.bpm());
+                    let p = dt.period / f;
+                    let per_bar = ((dt.beats_per_bar.max(1) as f64 * f).round() as u64).clamp(1, 16);
                     let window = (self.graph_secs * crate::audio::DEEP_RATE as f32) as f64;
                     let k_now = ((now_frame as f64 - anchor) / p).floor();
                     heard = ((k_now - window / p).floor() as i64..=k_now as i64).map(|k| to_hop(anchor + k as f64 * p)).collect();
                     tempo.period = (p / crate::music::HOP as f64) as f32;
-                    tempo.bpm = dt.bpm();
+                    tempo.bpm = dt.bpm() * f as f32;
                     tempo.confidence = 1.0;
-                    tempo.count = k_now.max(0.0) as u64 % dt.beats_per_bar.max(1) as u64 + 1;
-                    bar_len = Some(dt.beats_per_bar.max(1) as u64);
+                    tempo.count = k_now.max(0.0) as u64 % per_bar + 1;
+                    bar_len = Some(per_bar);
+                }
+            } else if let Some(&last) = heard.last()
+                && tempo.period > 0.0
+                && tempo.count > 0
+            {
+                // Live: outside the shown range, rebuild the beats at half or double speed from
+                // the last heard beat, keeping the bar count in step.
+                let f = self.factor(tempo.bpm);
+                if f != 1.0 {
+                    let p = tempo.period as f64;
+                    let b0 = tempo.count - 1; // index of the last heard beat
+                    let (anchor, idx0) = if f > 1.0 {
+                        (last, b0 * f as u64)
+                    } else {
+                        let step = (1.0 / f).round() as u64;
+                        (last - (b0 % step) as f64 * p, b0 / step)
+                    };
+                    let pd = p / f;
+                    let k_now = ((now - anchor) / pd).floor().max(0.0);
+                    let n = (self.graph_secs as f64 * m.hop_rate as f64 / pd).ceil();
+                    heard = ((k_now - n) as i64..=k_now as i64).map(|k| anchor + k as f64 * pd).collect();
+                    tempo.period = pd as f32;
+                    tempo.bpm *= f as f32;
+                    tempo.count = idx0 + k_now as u64 + 1;
                 }
             }
             (tempo, heard, onset, now, m.hop_rate.max(1.0), now.floor() as u64 + 1, bar_len)
@@ -75,7 +143,27 @@ impl Beat {
         let fs = theme.style.font_size;
         let big = FontId::proportional(fs * 2.2);
         let bpm_text = if has_tempo { format!("{:.0}", tempo.bpm) } else { "–".into() };
-        painter.text(area.left_top(), Align2::LEFT_TOP, bpm_text, big.clone(), c.text.c32());
+        let main = painter.text(area.left_top(), Align2::LEFT_TOP, bpm_text, big.clone(), c.text.c32());
+        // Half / double time beside it.
+        if has_tempo {
+            let mut alts = Vec::new();
+            if matches!(self.alt, AltTempo::Half | AltTempo::Both) && ALT_RANGE.contains(&(tempo.bpm / 2.0)) {
+                alts.push(format!("half {:.0}", tempo.bpm / 2.0));
+            }
+            if matches!(self.alt, AltTempo::Double | AltTempo::Both) && ALT_RANGE.contains(&(tempo.bpm * 2.0)) {
+                alts.push(format!("double {:.0}", tempo.bpm * 2.0));
+            }
+            let mid = FontId::proportional(fs * 0.85);
+            for (i, t) in alts.iter().enumerate() {
+                painter.text(
+                    pos2(main.right() + fs * 0.8, main.top() + fs * 0.2 + i as f32 * (mid.size + 2.0)),
+                    Align2::LEFT_TOP,
+                    t,
+                    mid.clone(),
+                    c.text_dim.c32(),
+                );
+            }
+        }
         painter.text(
             area.left_top() + vec2(0.0, big.size + 2.0),
             Align2::LEFT_TOP,
@@ -135,7 +223,19 @@ impl Beat {
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         ui.strong("Beat & tempo");
-        slider(ui, "Beats per bar", &mut self.beats_per_bar, 2.0..=12.0, "", 1.0);
+        slider(ui, "Slowest tempo", &mut self.slowest_bpm, 30.0..=120.0, " BPM", 5.0)
+            .on_hover_text("Slower tempos are shown at double time.");
+        slider(ui, "Fastest tempo", &mut self.fastest_bpm, 90.0..=300.0, " BPM", 5.0)
+            .on_hover_text("Faster tempos are shown at half time. At least twice the slowest.");
+        self.fastest_bpm = self.fastest_bpm.max(self.slowest_bpm * 2.0);
+        choice(
+            ui,
+            "Also show",
+            &mut self.alt,
+            &[(AltTempo::Both, "Half and double time"), (AltTempo::Half, "Half time"), (AltTempo::Double, "Double time"), (AltTempo::Off, "Nothing")],
+        );
+        slider(ui, "Beats per bar", &mut self.beats_per_bar, 2.0..=12.0, "", 1.0)
+            .on_hover_text("Live mode only; Deep mode detects the bar length.");
         slider(ui, "Pulse length", &mut self.pulse_ms, 50.0..=1000.0, " ms", 25.0);
         ui.checkbox(&mut self.show_graph, "Onset graph");
         slider(ui, "Graph length", &mut self.graph_secs, 2.0..=20.0, " s", 1.0);

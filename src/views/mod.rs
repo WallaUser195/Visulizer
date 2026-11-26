@@ -110,8 +110,29 @@ impl View {
         }
     }
 
+    /// What this view shows needs Deep mode (stems and trained models), or None. The live
+    /// guesses without it weren't reliable enough, so these views wait for Deep mode.
+    pub fn needs_deep(&self) -> Option<&'static str> {
+        match self {
+            View::Pitch(_) => Some("Pitch tracking"),
+            View::Stems(_) => Some("Stems"),
+            View::Drums(_) => Some("Drum tracking"),
+            View::Piano(p) if p.mode == piano::Mode::Notes => Some("Notes and the piano roll"),
+            _ => None,
+        }
+    }
+
     /// Draw the view filling `ui`. Right-click opens its settings.
     pub fn ui(&mut self, ui: &mut Ui, cx: &ViewCtx, id: u64) {
+        if let Some(what) = self.needs_deep()
+            && !deep_on(ui.ctx())
+        {
+            let resp = deep_placeholder(ui, cx, what, matches!(self, View::Piano(_)));
+            egui::Popup::context_menu(&resp)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.settings_ui(ui));
+            return;
+        }
         let resp = match self {
             View::Waveform(v) => v.ui(ui, cx, id),
             View::Meter(v) => v.ui(ui, cx),
@@ -153,6 +174,43 @@ impl View {
             View::Stems(v) => v.settings_ui(ui),
         }
     }
+}
+
+/// Shown instead of a view that needs Deep mode while it's off.
+fn deep_placeholder(ui: &mut Ui, cx: &ViewCtx, what: &str, piano: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click());
+    let theme = cx.theme;
+    let painter = ui.painter_at(rect);
+    let size = theme.style.font_size;
+    painter.text(
+        rect.center() - egui::vec2(0.0, size * 0.7),
+        egui::Align2::CENTER_CENTER,
+        format!("{what} — Deep mode only"),
+        egui::FontId::proportional(size),
+        theme.colors.text_dim.c32(),
+    );
+    let hint = if piano {
+        "Turn on Deep in the top bar, or right-click and pick Show: Spectrum on keys"
+    } else {
+        "Turn on Deep in the top bar (app source, e.g. Spotify)"
+    };
+    painter.text(
+        rect.center() + egui::vec2(0.0, size * 0.7),
+        egui::Align2::CENTER_CENTER,
+        hint,
+        egui::FontId::proportional(size * 0.75),
+        theme.colors.text_dim.c32().gamma_multiply(0.7),
+    );
+    resp
+}
+
+/// Whether Deep mode is on (set by the app each frame), for views and their settings menus.
+pub fn deep_on(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(egui::Id::NULL.with("deep_on"))).unwrap_or(false)
+}
+
+pub fn set_deep_on(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("deep_on"), on));
 }
 
 /// Mouse-wheel notches over `resp` this frame (fractional trackpad scrolling is accumulated).
@@ -350,21 +408,32 @@ impl AudioSource {
         }
     }
 
+    /// Stems are only offered while Deep mode is on (without it the view uses the whole mix).
     pub fn choice(&mut self, ui: &mut Ui) {
-        choice(
-            ui,
-            "Listen to",
-            self,
-            &[
-                (AudioSource::Mix, "Whole mix"),
-                (AudioSource::Vocals, "Vocals (Deep)"),
-                (AudioSource::Drums, "Drums (Deep)"),
-                (AudioSource::Bass, "Bass (Deep)"),
-                (AudioSource::Other, "Other instruments (Deep)"),
-                (AudioSource::Guitar, "Guitar (Deep, 6 stems)"),
-                (AudioSource::Piano, "Piano (Deep, 6 stems)"),
-            ],
-        );
+        let deep = deep_on(ui.ctx());
+        let options = [
+            (AudioSource::Mix, "Whole mix"),
+            (AudioSource::Vocals, "Vocals"),
+            (AudioSource::Drums, "Drums"),
+            (AudioSource::Bass, "Bass"),
+            (AudioSource::Other, "Other instruments"),
+            (AudioSource::Guitar, "Guitar (6 stems)"),
+            (AudioSource::Piano, "Piano (6 stems)"),
+        ];
+        let current = options.iter().find(|o| o.0 == *self).map_or("?", |o| o.1);
+        let shown = if deep || *self == AudioSource::Mix { current.to_string() } else { format!("{current} (Deep off: whole mix)") };
+        ui.menu_button(format!("Listen to: {shown}"), |ui| {
+            for (v, name) in options {
+                let enabled = deep || v == AudioSource::Mix;
+                let r = ui.add_enabled(enabled, egui::Button::selectable(*self == v, name));
+                if r.clicked() {
+                    *self = v;
+                }
+                if v == AudioSource::Mix && !deep {
+                    ui.label(egui::RichText::new("Stems need Deep mode").small().weak());
+                }
+            }
+        });
     }
 }
 
