@@ -484,6 +484,16 @@ impl VizApp {
             crate::views::slider(ui, "Delay", &mut self.config.deep_delay_secs, 4.0..=12.0, " s", 0.5)
                 .on_hover_text("How far Spotify's audio is delayed in Deep mode. More = models see more ahead. Applies next time Deep mode is turned on.");
             let current = if self.config.deep_preset.is_empty() { "keep current layout".to_string() } else { self.config.deep_preset.clone() };
+            let model = crate::ml::MODELS.iter().find(|m| m.0 == self.config.deep_model).map_or(self.config.deep_model.as_str(), |m| m.1);
+            ui.menu_button(format!("Stems: {model}"), |ui| {
+                for (name, label) in crate::ml::MODELS {
+                    if ui.selectable_label(self.config.deep_model == name, label).clicked() {
+                        self.config.deep_model = name.into();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Stem separation model. 6 stems also splits guitar and piano out of \"other\" but takes about twice the GPU time. Applies next time Deep mode is turned on.");
             ui.menu_button(format!("On Deep: {current}"), |ui| {
                 if ui.selectable_label(self.config.deep_preset.is_empty(), "Keep current layout").clicked() {
                     self.config.deep_preset.clear();
@@ -536,7 +546,7 @@ impl VizApp {
             self.audio.set_deep(Some(delay));
             self.analysis.shared.lock().delay_frames = (delay * crate::audio::DEEP_RATE as f32) as u64;
             self.deep_error = None;
-            match crate::ml::Worker::start(self.analysis.shared.clone()) {
+            match crate::ml::Worker::start(self.analysis.shared.clone(), &self.config.deep_model) {
                 Ok(w) => self.worker = Some(w),
                 Err(e) => self.deep_error = Some(format!("{e:#}")),
             }

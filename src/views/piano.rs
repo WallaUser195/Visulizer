@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::fft::{self, Analyzer};
 use super::{AudioSource, FxSettings, ViewCtx, choice, hz_to_midi, is_black_key, midi_to_hz, note_name, slider};
-use crate::ml::{STEM_BASS, STEM_OTHER, STEM_VOCALS};
+use crate::ml::{STEM_BASS, STEM_GUITAR, STEM_PIANO, STEM_VOCALS};
 use crate::gpu::bars::{Bar, BarBatch};
 use crate::gpu::{Layer, SceneCallback, size_px};
 
@@ -30,7 +30,7 @@ pub enum VocalNotes {
 pub enum NoteColor {
     /// Theme note colors (C, C#, …).
     Note,
-    /// Theme stem colors (vocals, bass, other).
+    /// Theme stem colors (vocals, bass, guitar, piano, other).
     Part,
 }
 
@@ -42,6 +42,9 @@ pub struct Piano {
     pub show_vocals: bool,
     pub show_bass: bool,
     pub show_other: bool,
+    /// Guitar and piano (6-stem model only).
+    pub show_guitar: bool,
+    pub show_piano: bool,
     pub vocal_notes: VocalNotes,
     /// Vocal pitch confidence needed for a vocal note.
     pub vocal_confidence: f32,
@@ -87,6 +90,8 @@ impl Default for Piano {
             show_vocals: true,
             show_bass: true,
             show_other: true,
+            show_guitar: true,
+            show_piano: true,
             vocal_notes: VocalNotes::Pitch,
             vocal_confidence: 0.05,
             color_by: NoteColor::Note,
@@ -203,6 +208,8 @@ impl Piano {
                 let shown = |stem: usize| match stem {
                     STEM_VOCALS => self.show_vocals && self.vocal_notes == VocalNotes::Model,
                     STEM_BASS => self.show_bass,
+                    STEM_GUITAR => self.show_guitar,
+                    STEM_PIANO => self.show_piano,
                     _ => self.show_other,
                 };
                 let mut v: Vec<crate::music::NoteEvent> = a
@@ -528,11 +535,9 @@ fn steady_notes(mut notes: Vec<crate::music::NoteEvent>, merge_gap: u64, min_len
 
 fn note_color(color_by: NoteColor, n: &crate::music::NoteEvent, theme: &crate::theme::Theme) -> crate::theme::Color {
     match (color_by, n.stem) {
-            (NoteColor::Part, Some(STEM_VOCALS)) => theme.stems.vocals,
-            (NoteColor::Part, Some(STEM_BASS)) => theme.stems.bass,
-            (NoteColor::Part, Some(STEM_OTHER)) => theme.stems.other,
-            _ => theme.notes[n.midi.rem_euclid(12) as usize],
-        }
+        (NoteColor::Part, Some(stem)) => theme.stems.color(stem),
+        _ => theme.notes[n.midi.rem_euclid(12) as usize],
+    }
 }
 
 impl Piano {
@@ -554,8 +559,10 @@ impl Piano {
                 }
             });
             ui.checkbox(&mut self.show_bass, "  Bass");
+            ui.checkbox(&mut self.show_guitar, "  Guitar").on_hover_text("Needs the 6-stem model (Settings → Deep mode).");
+            ui.checkbox(&mut self.show_piano, "  Piano").on_hover_text("Needs the 6-stem model (Settings → Deep mode).");
             ui.checkbox(&mut self.show_other, "  Other instruments");
-            choice(ui, "Color by", &mut self.color_by, &[(NoteColor::Note, "Note (C, C#, …)"), (NoteColor::Part, "Part (vocals / bass / other)")]);
+            choice(ui, "Color by", &mut self.color_by, &[(NoteColor::Note, "Note (C, C#, …)"), (NoteColor::Part, "Part (vocals / bass / guitar / …)")]);
             ui.checkbox(&mut self.show_chords, "Chords");
             ui.add_enabled_ui(self.show_chords, |ui| {
                 ui.checkbox(&mut self.rich_chords, "  7th, dim and sus chords");

@@ -102,6 +102,9 @@ pub struct Deep {
     pub sink_serial: Option<u64>,
     /// Stream nodes we redirected onto the sink (to restore later).
     pub moved: Vec<u32>,
+    /// Streams we pointed back at our sink once after something else moved them (WirePlumber
+    /// restoring a stream's old target can race our first move). A second move is a conflict.
+    pub reasserted: Vec<u32>,
     /// Set when another program moved a stream back off our sink.
     pub conflict: Option<String>,
     pub delay_secs: f32,
@@ -284,5 +287,5 @@ pub fn start(
         &mut params,
     )?;
     log::info!("routing through the visualizer: {delay_secs} s delay");
-    Ok(Deep { line, monitor, _sink_listener: sink_listener, sink, _out_listener: out_listener, out, sink_serial: None, moved: Vec::new(), conflict: None, delay_secs })
+    Ok(Deep { line, monitor, _sink_listener: sink_listener, sink, _out_listener: out_listener, out, sink_serial: None, moved: Vec::new(), reasserted: Vec::new(), conflict: None, delay_secs })
 }

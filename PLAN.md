@@ -175,6 +175,16 @@ Notes from Phase 2:
       low voices); bass fmin 33 Hz (below 32.7 Hz CREPE returns nothing)
 - [x] Hear switches on the Stems module; Deep loading bar; beats per bar in the Beat view
 
+### v0.11 — 6-stem separation ✅
+- [x] Demucs htdemucs_6s (adds guitar and piano) as the default; Settings → Deep mode → Stems
+      switches to 4-stem htdemucs; worker takes the model name, Rust side handles 4 or 6 stems
+- [x] Stems view lanes, Piano parts, Pitch sources (Guitar / Piano), Listen to, theme
+      `[stems] guitar/piano`; chords and the Lead skyline use guitar and piano notes
+- [x] Worker skips CREPE / Basic Pitch on stems silent in the window (6-stem cost: ~1.5 s per 2 s
+      region with everything active, much less in sparse music)
+- [x] Router re-points a stream once if the session manager moves it right after we did; only
+      a repeat counts as a conflict
+
 ### Phase 4 — Listening mode
 - [ ] Widget/overlay mode (transparent, borderless, always on top)
 - [ ] Beat-synced theme effects, preset switching, chord display

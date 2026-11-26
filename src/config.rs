@@ -23,6 +23,8 @@ pub struct Config {
     pub deep_delay_secs: f32,
     /// Preset to switch to when Deep mode turns on ("" = keep the current layout).
     pub deep_preset: String,
+    /// Deep mode's stem separation model (a Demucs name, see ml::MODELS).
+    pub deep_model: String,
 }
 
 impl Default for Config {
@@ -34,6 +36,7 @@ impl Default for Config {
             auto_gain: Default::default(),
             deep_delay_secs: 6.0,
             deep_preset: "Deep".into(),
+            deep_model: crate::ml::MODELS[0].0.into(),
         }
     }
 }

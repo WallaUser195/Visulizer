@@ -120,6 +120,8 @@ vocals = "#bb9af7"
 drums  = "#f7768e"
 bass   = "#e0af68"
 other  = "#7dcfff"
+guitar = "#9ece6a"
+piano  = "#ff9e64"
 glow   = 1.0
 
 [fx]

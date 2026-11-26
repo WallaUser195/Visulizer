@@ -388,7 +388,24 @@ pub struct StemsTheme {
     pub drums: Color,
     pub bass: Color,
     pub other: Color,
+    pub guitar: Color,
+    pub piano: Color,
     pub glow: f32,
+}
+
+impl StemsTheme {
+    /// Color of a stem (crate::ml::STEM_*).
+    pub fn color(&self, stem: usize) -> Color {
+        use crate::ml::{STEM_BASS, STEM_DRUMS, STEM_GUITAR, STEM_PIANO, STEM_VOCALS};
+        match stem {
+            STEM_VOCALS => self.vocals,
+            STEM_DRUMS => self.drums,
+            STEM_BASS => self.bass,
+            STEM_GUITAR => self.guitar,
+            STEM_PIANO => self.piano,
+            _ => self.other,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -76,6 +76,8 @@ vocals = "#8e44ad"
 drums  = "#c0392b"
 bass   = "#b7791f"
 other  = "#2c5f8a"
+guitar = "#2e7d32"
+piano  = "#d35400"
 
 [fx]
 glow = 0.0

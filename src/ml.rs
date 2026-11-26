@@ -17,11 +17,20 @@ use crate::analysis::AnalysisShared;
 use crate::music::{MusicAnalyzer, MusicShared};
 
 const WORKER_SRC: &str = include_str!("../ml/worker.py");
-// Stem order as sent by the worker (Demucs htdemucs): drums, bass, other, vocals.
+// Stem order as sent by the worker: Demucs htdemucs gives drums, bass, other, vocals;
+// htdemucs_6s adds guitar and piano after those (so the first four indices are shared).
 pub const STEM_DRUMS: usize = 0;
 pub const STEM_BASS: usize = 1;
 pub const STEM_OTHER: usize = 2;
 pub const STEM_VOCALS: usize = 3;
+pub const STEM_GUITAR: usize = 4;
+pub const STEM_PIANO: usize = 5;
+pub const MAX_STEMS: usize = 6;
+/// Separation models offered in settings: (Demucs name, label).
+pub const MODELS: [(&str, &str); 2] = [
+    ("htdemucs_6s", "6 stems (adds guitar, piano)"),
+    ("htdemucs", "4 stems (lighter)"),
+];
 const STEM_RING: usize = 1 << 20; // ~22 s at 48 kHz
 /// Frames per stem summary block (min/max), for drawing.
 pub const STEM_BLOCK: u64 = 256;
@@ -34,7 +43,8 @@ pub struct DeepNote {
     pub start: u64,
     pub end: u64,
     pub amp: f32,
-    /// Which stem the note was found in (STEM_BASS, STEM_OTHER or STEM_VOCALS).
+    /// Which stem the note was found in (STEM_BASS, STEM_OTHER, STEM_VOCALS, STEM_GUITAR or
+    /// STEM_PIANO).
     pub stem: usize,
 }
 
@@ -124,9 +134,11 @@ pub struct DeepShared {
     pub status: String,
     /// Model time per 2 s region (seconds).
     pub load: f32,
-    stems: Vec<[f32; 4]>,
+    /// How many stems the running model gives (4 or 6; see STEM_*).
+    pub stem_count: usize,
+    stems: Vec<[f32; MAX_STEMS]>,
     /// Per-block (min, max) of each stem, indexed by absolute frame / STEM_BLOCK.
-    blocks: Vec<[[f32; 2]; 4]>,
+    blocks: Vec<[[f32; 2]; MAX_STEMS]>,
     /// Stems are valid for frames `[stems_from, stems_end)`.
     pub stems_from: u64,
     pub stems_end: u64,
@@ -170,23 +182,26 @@ impl DeepShared {
         self.blocks[(block % STEM_BLOCKS as u64) as usize][stem]
     }
 
-    fn put_stems(&mut self, start: u64, frames: usize, data: &[f32]) {
+    /// `data` holds `count` stems of `frames` samples each, in STEM_* order.
+    fn put_stems(&mut self, start: u64, frames: usize, count: usize, data: &[f32]) {
+        let count = count.min(MAX_STEMS);
+        self.stem_count = count;
         if self.stems.is_empty() {
-            self.stems = vec![[0.0; 4]; STEM_RING];
-            self.blocks = vec![[[0.0; 2]; 4]; STEM_BLOCKS];
+            self.stems = vec![[0.0; MAX_STEMS]; STEM_RING];
+            self.blocks = vec![[[0.0; 2]; MAX_STEMS]; STEM_BLOCKS];
         }
         if start != self.stems_end || self.stems_end == 0 {
             self.stems_from = start;
         }
         for i in 0..frames {
             let f = start + i as u64;
-            let mut v = [0.0; 4];
-            for (s, x) in v.iter_mut().enumerate() {
+            let mut v = [0.0; MAX_STEMS];
+            for (s, x) in v.iter_mut().enumerate().take(count) {
                 *x = data[s * frames + i];
             }
             self.stems[(f % STEM_RING as u64) as usize] = v;
             let b = &mut self.blocks[((f / STEM_BLOCK) % STEM_BLOCKS as u64) as usize];
-            for s in 0..4 {
+            for s in 0..MAX_STEMS {
                 if f % STEM_BLOCK == 0 {
                     b[s] = [v[s], v[s]];
                 } else {
@@ -216,7 +231,8 @@ impl Drop for Worker {
 
 impl Worker {
     /// Start the worker and connect it to the analysis (which forwards captured audio).
-    pub fn start(shared: Arc<Mutex<AnalysisShared>>) -> Result<Worker> {
+    /// `model` is a Demucs model name (see MODELS).
+    pub fn start(shared: Arc<Mutex<AnalysisShared>>, model: &str) -> Result<Worker> {
         let dir = data_dir();
         let python = dir.join("venv/bin/python");
         if !python.exists() {
@@ -227,6 +243,7 @@ impl Worker {
         let mut child = Command::new(&python)
             .arg("-u")
             .arg(&script)
+            .arg(model)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -308,11 +325,12 @@ fn read_results(stdout: impl Read, shared: Arc<Mutex<AnalysisShared>>) {
             "timing" => shared.lock().deep.load = msg.get("total").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32,
             "stems" => {
                 let (start, frames) = (num("start"), num("frames") as usize);
+                let count = msg.get("names").and_then(|n| n.as_array()).map_or(4, |n| n.len());
                 let data: Vec<f32> = payload.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-                if data.len() < frames * 4 {
+                if count < 4 || data.len() < frames * count {
                     continue;
                 }
-                shared.lock().deep.put_stems(start, frames, &data);
+                shared.lock().deep.put_stems(start, frames, count, &data);
                 // Drum hits from the drum stem alone: no bass or vocals to confuse them.
                 if drums.as_ref().is_none_or(|d| d.1 != start) {
                     let mut s = shared.lock();

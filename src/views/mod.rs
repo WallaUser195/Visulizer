@@ -331,18 +331,22 @@ pub enum AudioSource {
     Drums,
     Bass,
     Other,
+    Guitar,
+    Piano,
 }
 
 impl AudioSource {
     /// Stem index for `AnalysisShared::copy_*_from` (None = the mix).
     pub fn stem(self) -> Option<usize> {
-        use crate::ml::{STEM_BASS, STEM_DRUMS, STEM_OTHER, STEM_VOCALS};
+        use crate::ml::{STEM_BASS, STEM_DRUMS, STEM_GUITAR, STEM_OTHER, STEM_PIANO, STEM_VOCALS};
         match self {
             AudioSource::Mix => None,
             AudioSource::Vocals => Some(STEM_VOCALS),
             AudioSource::Drums => Some(STEM_DRUMS),
             AudioSource::Bass => Some(STEM_BASS),
             AudioSource::Other => Some(STEM_OTHER),
+            AudioSource::Guitar => Some(STEM_GUITAR),
+            AudioSource::Piano => Some(STEM_PIANO),
         }
     }
 
@@ -357,6 +361,8 @@ impl AudioSource {
                 (AudioSource::Drums, "Drums (Deep)"),
                 (AudioSource::Bass, "Bass (Deep)"),
                 (AudioSource::Other, "Other instruments (Deep)"),
+                (AudioSource::Guitar, "Guitar (Deep, 6 stems)"),
+                (AudioSource::Piano, "Piano (Deep, 6 stems)"),
             ],
         );
     }

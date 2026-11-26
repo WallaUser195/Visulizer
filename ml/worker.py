@@ -9,7 +9,8 @@ stdin packets:   <u64 start_frame> <u32 n_frames> <u32 reserved> <n_frames * 2 f
 stdout messages: <u32 json_len> <json> <u32 payload_len> <payload>
 stderr:          log lines
 
-Models: Demucs (htdemucs) stem separation, CREPE vocal pitch on the vocal stem, Basic Pitch
+Models: Demucs stem separation (htdemucs_6s by default: drums, bass, other, vocals, guitar,
+piano; or htdemucs: the first four; chosen by the first command-line argument), CREPE vocal pitch on the vocal stem, Basic Pitch
 notes on each tonal stem (bass, other, vocals; tagged), Beat This! beats and downbeats.
 """
 
@@ -133,9 +134,11 @@ def main():
     from demucs.apply import apply_model
     from demucs.pretrained import get_model
 
-    demucs = get_model("htdemucs")
+    model_name = sys.argv[1] if len(sys.argv) > 1 else "htdemucs_6s"
+    log("stem model", model_name)
+    demucs = get_model(model_name)
     demucs.to(dev).eval()
-    sources = list(demucs.sources)  # drums, bass, other, vocals
+    sources = list(demucs.sources)  # drums, bass, other, vocals[, guitar, piano]
     sr_d = demucs.samplerate
 
     import torchcrepe
@@ -192,21 +195,31 @@ def main():
             ref = x.mean(0)
             mean, std = ref.mean(), ref.std() + 1e-8
             stems = apply_model(demucs, ((x - mean) / std)[None], device=dev, shifts=0, split=True, overlap=0.25, progress=False)[0]
-            stems = stems * std + mean  # (4, 2, T)
+            stems = stems * std + mean  # (n_stems, 2, T)
             stems = AF.resample(stems, sr_d, RATE)
             n = stems.shape[-1]
             if n < w1 - w0:
                 stems = torch.nn.functional.pad(stems, (0, (w1 - w0) - n))
             stems = stems[..., : w1 - w0]
-            mono = stems.mean(1)  # (4, T)
+            mono = stems.mean(1)  # (n_stems, T)
         region = mono[:, ctx_l:ctx_l + hop_n].float().cpu().numpy().astype("<f4")
         timings["demucs"] = time.time() - t
         send({"type": "stems", "start": int(r0), "frames": int(hop_n), "names": sources}, region.tobytes())
 
+        # Stems that are essentially silent in this window skip the models below (saves time;
+        # e.g. no vocals in an instrumental, no piano in most rock).
+        level_db = 10.0 * torch.log10(mono.pow(2).mean(-1) + 1e-12)
+        active = {name: bool(level_db[i] > -50.0) for i, name in enumerate(sources)}
 
         # ---- Pitch lines (CREPE on the vocal and bass stems; both are usually monophonic) ----
         t = time.time()
         for kind, idx, fmin, fmax in (("vocals", sources.index("vocals"), 60.0, 1100.0), ("bass", sources.index("bass"), 33.0, 400.0)):
+            # Frame k is centered at k * 10 ms from the window start.
+            k0 = int(np.ceil(ctx_l / CREPE_HOP))
+            k1 = int((ctx_l + hop_n) / CREPE_HOP)
+            if not active[kind]:
+                send({"type": kind, "start": int(w0 + k0 * CREPE_HOP), "hop": CREPE_HOP, "f0": [0.0] * (k1 - k0), "conf": [0.0] * (k1 - k0)})
+                continue
             try:
                 with torch.no_grad():
                     x16 = AF.resample(mono[idx][None], RATE, 16000)
@@ -218,13 +231,10 @@ def main():
                     # Silence gate on the stem's plain level. (torchcrepe's own Silence filter is
                     # A-weighted, which wrongly mutes bass and dulls low voices.)
                     frames = torch.nn.functional.pad(x16, (512, 512)).unfold(-1, 1024, 160)[..., : per.shape[-1], :]
-                    level_db = 10.0 * torch.log10(frames.pow(2).mean(-1) + 1e-12)
-                    per = torch.where(level_db < -55.0, torch.zeros_like(per), per)
+                    frame_db = 10.0 * torch.log10(frames.pow(2).mean(-1) + 1e-12)
+                    per = torch.where(frame_db < -55.0, torch.zeros_like(per), per)
                 f0 = f0[0].cpu().numpy()
                 per = per[0].cpu().numpy()
-                # Frame k is centered at k * 10 ms from the window start.
-                k0 = int(np.ceil(ctx_l / CREPE_HOP))
-                k1 = int((ctx_l + hop_n) / CREPE_HOP)
                 send({
                     "type": kind, "start": int(w0 + k0 * CREPE_HOP), "hop": CREPE_HOP,
                     "f0": [round(float(v), 2) for v in f0[k0:k1]],
@@ -242,7 +252,9 @@ def main():
 
                 notes = []
                 # (stem, lowest Hz, highest Hz) — ranges suited to each part.
-                for name, fmin, fmax in (("bass", 30.0, 400.0), ("other", 40.0, 2100.0), ("vocals", 70.0, 1300.0)):
+                parts = [("bass", 30.0, 400.0), ("other", 40.0, 2100.0), ("vocals", 70.0, 1300.0),
+                         ("guitar", 70.0, 1400.0), ("piano", 27.0, 4200.0)]
+                for name, fmin, fmax in [p for p in parts if p[0] in sources and active[p[0]]]:
                     idx = sources.index(name)
                     with tempfile.NamedTemporaryFile(suffix=".wav", dir=shm) as tmp:
                         sf.write(tmp.name, mono[idx].float().cpu().numpy(), RATE)

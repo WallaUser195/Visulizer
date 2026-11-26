@@ -1,5 +1,5 @@
-//! Stems (Deep mode): vocals, drums, bass and other, separated by the model, as scrolling
-//! waveforms in their own lanes.
+//! Stems (Deep mode): vocals, drums, bass and other (plus guitar and piano with the 6-stem
+//! model), separated by the model, as scrolling waveforms in their own lanes.
 
 use egui::{Align2, FontId, Response, Sense, Ui, pos2};
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::{FxSettings, ViewCtx, slider};
 use crate::gpu::bars::{Bar, BarBatch};
 use crate::gpu::{Layer, SceneCallback, size_px};
-use crate::ml::{STEM_BASS, STEM_BLOCK, STEM_DRUMS, STEM_OTHER, STEM_VOCALS};
+use crate::ml::{MAX_STEMS, STEM_BASS, STEM_BLOCK, STEM_DRUMS, STEM_GUITAR, STEM_OTHER, STEM_PIANO, STEM_VOCALS};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,17 +18,24 @@ pub struct Stems {
     pub gain_db: f32,
     pub fx: FxSettings,
     #[serde(skip)]
-    peaks: [f32; 4],
+    peaks: [f32; MAX_STEMS],
 }
 
 impl Default for Stems {
     fn default() -> Self {
-        Stems { window_secs: 6.0, normalize: true, gain_db: 0.0, fx: FxSettings::default(), peaks: [0.0; 4] }
+        Stems { window_secs: 6.0, normalize: true, gain_db: 0.0, fx: FxSettings::default(), peaks: [0.0; MAX_STEMS] }
     }
 }
 
-/// Lane order top → bottom.
-const LANES: [(usize, &str); 4] = [(STEM_VOCALS, "Vocals"), (STEM_DRUMS, "Drums"), (STEM_BASS, "Bass"), (STEM_OTHER, "Other")];
+/// Lane order top → bottom (stems the running model doesn't give are left out).
+const LANES: [(usize, &str); MAX_STEMS] = [
+    (STEM_VOCALS, "Vocals"),
+    (STEM_DRUMS, "Drums"),
+    (STEM_BASS, "Bass"),
+    (STEM_GUITAR, "Guitar"),
+    (STEM_PIANO, "Piano"),
+    (STEM_OTHER, "Other"),
+];
 
 impl Stems {
     pub fn ui(&mut self, ui: &mut Ui, cx: &ViewCtx, id: u64) -> Response {
@@ -44,12 +51,14 @@ impl Stems {
         let cols = (size[0] as usize / 2).clamp(16, 2048);
         let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
 
-        let (data, available) = {
+        let (data, available, lanes) = {
             let a = cx.analysis.lock();
+            let count = if a.deep.stem_count == 0 { 4 } else { a.deep.stem_count };
+            let lanes: Vec<(usize, &str)> = LANES.iter().copied().filter(|l| l.0 < count).collect();
             let now = a.now_frame();
             let span = (self.window_secs * crate::audio::DEEP_RATE as f32) as u64;
             let available = a.deep.covers(now.saturating_sub(1));
-            let mut data = vec![[[0.0f32; 2]; 4]; cols];
+            let mut data = vec![[[0.0f32; 2]; MAX_STEMS]; cols];
             if available {
                 let first_block = now.saturating_sub(span) / STEM_BLOCK;
                 let last_block = now / STEM_BLOCK;
@@ -68,18 +77,19 @@ impl Stems {
                     }
                 }
             }
-            (data, available)
+            (data, available, lanes)
         };
+        let n_lanes = lanes.len() as f32;
 
         // Per-lane scaling: follow each stem's recent peak (slow release) when normalizing.
         let gain = 10f32.powf((self.gain_db + cx.auto_gain_db) / 20.0);
-        for s in 0..4 {
+        for s in 0..MAX_STEMS {
             let peak = data.iter().map(|d| d[s][1].max(-d[s][0])).fold(0.0, f32::max);
             self.peaks[s] = peak.max(self.peaks[s] * (-dt / 3.0).exp());
         }
-        let lane_h = 2.0 / 4.0;
-        let mut bars = Vec::with_capacity(cols * 4);
-        for (lane, &(s, _)) in LANES.iter().enumerate() {
+        let lane_h = 2.0 / n_lanes;
+        let mut bars = Vec::with_capacity(cols * lanes.len());
+        for (lane, &(s, _)) in lanes.iter().enumerate() {
             let color = self.color(s, theme);
             let center = 1.0 - lane_h * (lane as f32 + 0.5);
             let scale = if self.normalize { 0.9 / self.peaks[s].max(0.02) } else { gain };
@@ -100,8 +110,8 @@ impl Stems {
         let font = FontId::proportional(theme.style.font_size * 0.8);
         let small = FontId::proportional(theme.style.font_size * 0.65);
         let hearing = cx.analysis.lock().hear;
-        for (lane, &(s, name)) in LANES.iter().enumerate() {
-            let y = rect.top() + rect.height() * (lane as f32 + 0.5) / 4.0;
+        for (lane, &(s, name)) in lanes.iter().enumerate() {
+            let y = rect.top() + rect.height() * (lane as f32 + 0.5) / n_lanes;
             painter.text(pos2(rect.left() + 2.0, y - font.size * 0.55), Align2::LEFT_CENTER, name, font.clone(), self.c32(s, theme));
             // "hear" switch: listen to just this stem (click again for the mix).
             let on = hearing == Some(s);
@@ -135,21 +145,11 @@ impl Stems {
     }
 
     fn c32(&self, s: usize, theme: &crate::theme::Theme) -> egui::Color32 {
-        match s {
-            STEM_VOCALS => theme.stems.vocals.c32(),
-            STEM_DRUMS => theme.stems.drums.c32(),
-            STEM_BASS => theme.stems.bass.c32(),
-            _ => theme.stems.other.c32(),
-        }
+        theme.stems.color(s).c32()
     }
 
     fn color(&self, s: usize, theme: &crate::theme::Theme) -> [f32; 4] {
-        match s {
-            STEM_VOCALS => theme.stems.vocals.f32(),
-            STEM_DRUMS => theme.stems.drums.f32(),
-            STEM_BASS => theme.stems.bass.f32(),
-            _ => theme.stems.other.f32(),
-        }
+        theme.stems.color(s).f32()
     }
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {

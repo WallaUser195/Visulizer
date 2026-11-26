@@ -21,6 +21,10 @@ pub enum Source {
     Bass,
     /// Lead melody of the instruments (Deep: the highest instrument note at each moment).
     Lead,
+    /// Guitar melody (Deep, 6-stem model: the highest guitar note at each moment).
+    Guitar,
+    /// Piano melody (Deep, 6-stem model: the highest piano note at each moment).
+    Piano,
     /// Whole-mix single-pitch detector: for a solo voice or instrument.
     Solo,
 }
@@ -100,11 +104,17 @@ impl PitchView {
             match self.source {
                 Source::Vocals if deep && !a.deep.vocals.is_empty() => line(&a.deep.vocals),
                 Source::Bass if deep && !a.deep.bass.is_empty() => line(&a.deep.bass),
-                Source::Lead if deep => {
+                Source::Lead | Source::Guitar | Source::Piano if deep => {
                     // Skyline: the highest instrument note sounding at each 10 ms step.
+                    use crate::ml::{STEM_GUITAR, STEM_OTHER, STEM_PIANO};
                     let step = crate::audio::DEEP_RATE as u64 / 100;
                     let n = (self.history_secs * 100.0) as u64;
-                    let notes: Vec<_> = a.deep.notes.iter().filter(|x| x.stem == crate::ml::STEM_OTHER).collect();
+                    let stems: &[usize] = match self.source {
+                        Source::Guitar => &[STEM_GUITAR],
+                        Source::Piano => &[STEM_PIANO],
+                        _ => &[STEM_OTHER, STEM_GUITAR, STEM_PIANO],
+                    };
+                    let notes: Vec<_> = a.deep.notes.iter().filter(|x| stems.contains(&x.stem)).collect();
                     let at = |f: u64| -> Pitch {
                         notes
                             .iter()
@@ -118,7 +128,7 @@ impl PitchView {
                 }
                 _ => {
                     let src = match self.source {
-                        Source::Vocals | Source::Lead => &m.melody,
+                        Source::Vocals | Source::Lead | Source::Guitar | Source::Piano => &m.melody,
                         Source::Bass => &m.bass,
                         Source::Solo => &m.pitch,
                     };
@@ -276,6 +286,8 @@ impl PitchView {
                 (Source::Vocals, "Vocals"),
                 (Source::Bass, "Bass line"),
                 (Source::Lead, "Lead melody (instruments)"),
+                (Source::Guitar, "Guitar (Deep, 6 stems)"),
+                (Source::Piano, "Piano (Deep, 6 stems)"),
                 (Source::Solo, "Solo instrument / voice (whole mix)"),
             ],
         );

@@ -338,6 +338,17 @@ impl State {
             return;
         }
         let by_ee = self.nodes.values().any(|n| n.node_name == EASYEFFECTS_SINK && Some(n.serial.to_string().as_str()) == value);
+        // Not Easy Effects: likely the session manager restoring the stream's old target just
+        // after our move. Point it back once; only a repeat counts as a conflict.
+        if !by_ee
+            && !deep.reasserted.contains(&subject)
+            && let Some(md) = &self.metadata
+        {
+            deep.reasserted.push(subject);
+            md.set_property(subject, "target.object", Some("Spa:Id"), Some(&ours.to_string()));
+            log::info!("routing: node {subject} was moved to {value:?}; moved it back");
+            return;
+        }
         let app = match &self.selection {
             SourceSel::App { name } => name.clone(),
             _ => "the app".into(),
@@ -378,6 +389,7 @@ impl State {
             }
         }
         deep.moved.retain(|id| self.nodes.contains_key(id));
+        deep.reasserted.retain(|id| self.nodes.contains_key(id));
         let status = if targets.is_empty() { StreamStatus::Waiting(label) } else { StreamStatus::Streaming(label) };
         if deep.conflict.is_none() {
             self.shared.lock().deep_conflict = None;

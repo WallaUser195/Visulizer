@@ -74,11 +74,14 @@ The **Deep** button in the top bar (app sources only) routes the app's audio thr
 visualizer and delays it by 6 s (Settings → Deep mode → Delay). With that head start, trained
 models run on the GPU and every view still lines up with what you hear:
 
-- **Demucs** splits the song into vocals, drums, bass and other (**Stems** view)
+- **Demucs** splits the song into vocals, drums, bass, guitar, piano and other (**Stems** view).
+  Settings → Deep mode → **Stems** picks the model: **6 stems** (default) or **4 stems** (no
+  guitar/piano, lighter on the GPU); applies the next time Deep turns on
 - **Drums** come from the drum stem alone, so bass and vocals no longer leak into the lanes
 - **CREPE** tracks the vocal pitch on the vocal stem (**Pitch** view → Melody/vocals), drawn
   as note bars with the pitch curve on top
-- **Basic Pitch** finds notes in everything except drums (**Piano** roll)
+- **Basic Pitch** finds notes in every stem except drums (**Piano** roll); stems that are silent
+  at the moment are skipped
 - **Beat This!** finds beats and the real first beat of each bar (**Beat** view)
 
 **With Easy Effects:** Easy Effects moves every app it processes back to itself, so it would undo
@@ -99,18 +102,18 @@ clear, and with **Color by: Part** chord notes take the chord's color. In Deep m
 1.5 s ahead, so they change less and only show where the harmony is clear.
 
 **Pitch view** follows **Vocals**, the **Bass line**, the **Lead melody** (highest instrument
-note) or a **Solo** instrument; Deep mode uses the separated stems. **Auto range** fits the
+note), **Guitar** or **Piano** (6 stems), or a **Solo** instrument; Deep mode uses the separated stems. **Auto range** fits the
 notes being played. **Vocals:** notes are decided on the pitch averaged over **Vibrato smoothing**
 (about one vibrato cycle), using the Deep delay to look slightly ahead, so wide vibrato stays
 one note; the tuner shows the vibrato depth. **Min confidence** is how sure the pitch tracker
 must be before a point is drawn; with the vocal stem, very low values (~0.01–0.05) work best.
 
 **Choosing what's shown where (Deep mode):**
-- **Piano** (Notes mode): switch the **Vocals**, **Bass** and **Other instruments** parts on or
-  off, take vocal notes from the vocal pitch tracker (most accurate) or the note model, and
+- **Piano** (Notes mode): switch the **Vocals**, **Bass**, **Guitar**, **Piano** and **Other
+  instruments** parts on or off, take vocal notes from the vocal pitch tracker (most accurate) or the note model, and
   **Color by** note or by part (part colors are the theme's `[stems]` colors).
 - **Spectrum**, **Spectrogram**, **Oscilloscope** and the Piano's spectrum mode have **Listen to**:
-  the whole mix, or just the vocals, drums, bass or other instruments.
+  the whole mix, or just the vocals, drums, bass, guitar, piano or other instruments.
 - Build the layout you want, save it as a preset, and pick it under Settings → Deep mode →
   **On Deep** (or keep the current layout).
 
