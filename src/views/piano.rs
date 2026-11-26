@@ -156,7 +156,9 @@ impl Piano {
         let (steps, fine) = super::wheel_steps(ui, &resp);
         if steps != 0.0 && self.mode == Mode::Notes {
             self.roll_secs = (self.roll_secs - steps * if fine { 0.05 } else { 0.25 }).clamp(0.5, 20.0);
-            ui.data_mut(|d| d.insert_temp(resp.id.with("roll_changed"), ui.input(|i| i.time)));
+            // Read the time first: input() inside data_mut() would re-lock egui's context (deadlock).
+            let t = ui.input(|i| i.time);
+            ui.data_mut(|d| d.insert_temp(resp.id.with("roll_changed"), t));
         }
         if rect.width() < 20.0 || rect.height() < 20.0 {
             return resp;
