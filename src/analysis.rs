@@ -302,7 +302,9 @@ impl AnalysisShared {
 }
 
 pub enum AnalysisMsg {
-    NewStream { consumer: rtrb::Consumer<f32>, rate: Arc<AtomicU32> },
+    /// A new capture stream. `base` is set to the analysis frame index of the stream's first
+    /// frame once it arrives (lets Deep mode line its delay line up with analysis results).
+    NewStream { consumer: rtrb::Consumer<f32>, rate: Arc<AtomicU32>, base: Arc<std::sync::atomic::AtomicU64> },
     Quit,
 }
 
@@ -495,6 +497,7 @@ fn on_track_change(
         cache.save();
     }
     let seed = cache.get(&next.id).cloned();
+    s.deep.tempo = Default::default();
     s.loudness_ctl.reset_requested = true;
     s.lufs_hint = seed.as_ref().and_then(|st| st.lufs);
     if let Some(lufs) = s.lufs_hint {
@@ -519,12 +522,14 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
     let mut music: Option<crate::music::MusicAnalyzer> = None;
     let mut cache = crate::trackcache::TrackCache::load();
     let mut current_track: Option<crate::nowplaying::Track> = None;
+    let mut stream_base: Option<Arc<std::sync::atomic::AtomicU64>> = None;
 
     loop {
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                AnalysisMsg::NewStream { consumer, rate } => {
+                AnalysisMsg::NewStream { consumer, rate, base } => {
                     input = Some((consumer, rate));
+                    stream_base = Some(base);
                     acc = Accum::new();
                     carry = None;
                 }
@@ -573,6 +578,9 @@ fn run(rx: Receiver<AnalysisMsg>, shared: Arc<Mutex<AnalysisShared>>) {
                                 s.push_block(b);
                             }
                             let start = s.frames;
+                            if let Some(b) = stream_base.take() {
+                                b.store(start, Ordering::Release);
+                            }
                             s.push_frames(&frames);
                             if let Some(tx) = &s.ml_tx {
                                 let _ = tx.try_send((start, frames.clone()));

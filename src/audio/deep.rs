@@ -15,7 +15,12 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use parking_lot::Mutex;
+
+use crate::analysis::AnalysisShared;
 
 use anyhow::{Context as _, Result};
 use pipewire as pw;
@@ -33,8 +38,10 @@ const RING_SAMPLES: usize = 1 << 17;
 const MIN_DELAY: usize = 1024;
 
 struct DelayLine {
-    buf: VecDeque<[f32; 2]>,
+    /// (frame, its sequence number since the stream started)
+    buf: VecDeque<([f32; 2], u64)>,
     delay: usize,
+    next_seq: u64,
 }
 
 impl DelayLine {
@@ -43,20 +50,25 @@ impl DelayLine {
         if self.buf.len() > self.delay + RATE as usize * 10 {
             self.buf.pop_front();
         }
-        self.buf.push_back(f);
+        self.buf.push_back((f, self.next_seq));
+        self.next_seq += 1;
     }
 
     /// Fill `n` frames of output. Plays only while a full delay is buffered (otherwise
     /// silence, without consuming), which keeps the delay constant across pauses.
-    fn pull(&mut self, n: usize, mut write: impl FnMut(usize, [f32; 2])) {
+    /// Returns the sequence number of the first frame played, if any were.
+    fn pull(&mut self, n: usize, mut write: impl FnMut(usize, [f32; 2])) -> Option<u64> {
         if self.buf.len() >= self.delay + n {
+            let first = self.buf.front().map(|f| f.1);
             for i in 0..n {
-                write(i, self.buf.pop_front().unwrap_or([0.0; 2]));
+                write(i, self.buf.pop_front().map_or([0.0; 2], |f| f.0));
             }
+            first
         } else {
             for i in 0..n {
                 write(i, [0.0; 2]);
             }
+            None
         }
     }
 }
@@ -68,10 +80,17 @@ struct SinkData {
 
 struct OutData {
     line: Rc<RefCell<DelayLine>>,
+    /// Play this stem instead of the mix (debug listening), if set.
+    monitor: Rc<Cell<Option<usize>>>,
+    /// Analysis frame index of sequence number 0.
+    base: Arc<AtomicU64>,
+    analysis: Arc<Mutex<AnalysisShared>>,
+    scratch: Vec<[f32; 2]>,
 }
 
 pub struct Deep {
     line: Rc<RefCell<DelayLine>>,
+    monitor: Rc<Cell<Option<usize>>>,
     // Listeners before streams: they must be dropped first.
     _sink_listener: pw::stream::StreamListener<SinkData>,
     sink: pw::stream::StreamRc,
@@ -96,6 +115,11 @@ impl Deep {
         let excess = line.buf.len().saturating_sub(frames);
         line.buf.drain(..excess);
         self.delay_secs = secs;
+    }
+
+    /// Hear one separated stem instead of the mix (`None` = the mix).
+    pub fn set_monitor(&mut self, stem: Option<usize>) {
+        self.monitor.set(stem);
     }
 
     pub fn stop(&mut self) {
@@ -131,8 +155,11 @@ pub fn start(
     delay_secs: f32,
     analysis_tx: &crossbeam_channel::Sender<AnalysisMsg>,
     out_target: Option<String>,
+    analysis: Arc<Mutex<AnalysisShared>>,
 ) -> Result<Deep> {
-    let line = Rc::new(RefCell::new(DelayLine { buf: VecDeque::new(), delay: ((delay_secs * RATE as f32) as usize).max(MIN_DELAY) }));
+    let line = Rc::new(RefCell::new(DelayLine { buf: VecDeque::new(), delay: ((delay_secs * RATE as f32) as usize).max(MIN_DELAY), next_seq: 0 }));
+    let monitor = Rc::new(Cell::new(None));
+    let base = Arc::new(AtomicU64::new(u64::MAX));
     let group = "visualizer-deep";
 
     // ---- Virtual sink: apps play into this ----
@@ -147,7 +174,7 @@ pub fn start(
     };
     let sink = pw::stream::StreamRc::new(core.clone(), SINK_NAME, sink_props)?;
     let (producer, consumer) = rtrb::RingBuffer::<f32>::new(RING_SAMPLES);
-    let _ = analysis_tx.send(AnalysisMsg::NewStream { consumer, rate: Arc::new(AtomicU32::new(RATE)) });
+    let _ = analysis_tx.send(AnalysisMsg::NewStream { consumer, rate: Arc::new(AtomicU32::new(RATE)), base: base.clone() });
     let sink_listener = sink
         .add_local_listener_with_user_data(SinkData { line: line.clone(), producer })
         .process(|stream, d| {
@@ -193,7 +220,7 @@ pub fn start(
     }
     let out = pw::stream::StreamRc::new(core.clone(), OUT_NAME, out_props)?;
     let out_listener = out
-        .add_local_listener_with_user_data(OutData { line: line.clone() })
+        .add_local_listener_with_user_data(OutData { line: line.clone(), monitor: monitor.clone(), base, analysis, scratch: Vec::new() })
         .process(|stream, d| {
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
             let requested = buffer.requested() as usize;
@@ -202,10 +229,28 @@ pub fn start(
             let n = if let Some(slice) = data.data() {
                 let max = slice.len() / 8;
                 let n = if requested > 0 { requested.min(max) } else { max };
-                d.line.borrow_mut().pull(n, |i, f| {
+                let first = d.line.borrow_mut().pull(n, |i, f| {
                     slice[8 * i..8 * i + 4].copy_from_slice(&f[0].to_le_bytes());
                     slice[8 * i + 4..8 * i + 8].copy_from_slice(&f[1].to_le_bytes());
                 });
+                // Debug listening: replace the mix with one stem, sample-aligned via the
+                // analysis frame index. Falls back to the mix where the stem isn't ready.
+                let base = d.base.load(Ordering::Acquire);
+                if let (Some(stem), Some(seq)) = (d.monitor.get(), first)
+                    && base != u64::MAX
+                {
+                    let from = base + seq;
+                    let a = d.analysis.lock();
+                    if a.deep.covers(from) && a.deep.covers(from + n as u64 - 1) {
+                        d.scratch.clear();
+                        a.deep.copy_stem(stem, from, from + n as u64, &mut d.scratch);
+                        drop(a);
+                        for (i, f) in d.scratch.iter().enumerate() {
+                            slice[8 * i..8 * i + 4].copy_from_slice(&f[0].to_le_bytes());
+                            slice[8 * i + 4..8 * i + 8].copy_from_slice(&f[1].to_le_bytes());
+                        }
+                    }
+                }
                 n
             } else {
                 0
@@ -228,5 +273,5 @@ pub fn start(
         &mut params,
     )?;
     log::info!("routing through the visualizer: {delay_secs} s delay");
-    Ok(Deep { line, _sink_listener: sink_listener, sink, _out_listener: out_listener, out, sink_serial: None, moved: Vec::new(), conflict: None, delay_secs })
+    Ok(Deep { line, monitor, _sink_listener: sink_listener, sink, _out_listener: out_listener, out, sink_serial: None, moved: Vec::new(), conflict: None, delay_secs })
 }

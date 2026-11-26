@@ -30,8 +30,8 @@ struct SpecU {
 @group(0) @binding(1) var hsamp: sampler;
 @group(0) @binding(2) var<uniform> u: SpecU;
 
-// dB encoding of the 8-bit history texture. Channels: r = level, g = level relative to the
-// slice's loudest bin, b = 1 on spectral peaks.
+// History texture channels: r = level (dB, encoded below), g = "loudest only" brightness,
+// b = 1 on spectral peaks.
 const DB_FLOOR: f32 = -140.0;
 
 fn gpos(i: u32) -> f32 {
@@ -72,9 +72,9 @@ fn level_at(freq: f32, slice: f32) -> f32 {
     let db = DB_FLOOR + s.r * -DB_FLOOR + u.slope * log2(max(freq, 1.0) / 1000.0) + u.gain_db;
     var t = clamp((db - u.db_min) / (u.db_max - u.db_min), 0.0, 1.0);
     if (u.mode == 1u) {
-        let rel = DB_FLOOR + s.g * -DB_FLOOR;
-        // Relative to this moment's loudest sound, but true silence stays hidden.
-        t = select(0.0, clamp(1.0 + rel / u.focus_db, 0.0, 1.0), db > u.db_min);
+        // Brightness relative to this moment's loudest sound (see encode_slice); true silence
+        // stays hidden.
+        t = select(0.0, s.g, db > u.db_min);
     }
     if (u.peaks == 1u) {
         t = t * s.b;

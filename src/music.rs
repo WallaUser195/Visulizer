@@ -1196,3 +1196,144 @@ mod tests {
         assert!(kicks + 3 >= expected && kicks <= expected + 2, "kicks = {kicks}, expected ≈ {expected}");
     }
 }
+
+// ---- Vibrato-aware note segmentation (vocal pitch) -------------------------------------
+
+/// A note cut from a pitch track: points `[start, end)` and its MIDI note.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PitchSegment {
+    pub start: usize,
+    pub end: usize,
+    pub midi: i32,
+}
+
+/// Center pitch (MIDI, fractional) per point with vibrato averaged out: unvoiced points
+/// (`f0 <= 0` or confidence below `min_conf`) are `None`; short gaps are bridged; the rest is a
+/// centered moving average over `smooth_ms` (about one vibrato cycle cancels the wobble).
+pub fn pitch_center(points: &[Pitch], rate_hz: f32, min_conf: f32, smooth_ms: f32, gap_ms: f32) -> Vec<Option<f32>> {
+    let midi: Vec<Option<f32>> = points
+        .iter()
+        .map(|p| (p.f0 > 0.0 && p.confidence >= min_conf).then(|| 69.0 + 12.0 * (p.f0 / 440.0).log2()))
+        .collect();
+    // Bridge short unvoiced gaps between nearby pitches.
+    let gap = (gap_ms / 1000.0 * rate_hz) as usize;
+    let mut filled = midi.clone();
+    let mut i = 0;
+    while i < midi.len() {
+        if midi[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < midi.len() && midi[i].is_none() {
+            i += 1;
+        }
+        if let (Some(Some(a)), Some(Some(b))) = (start.checked_sub(1).map(|j| midi[j]), midi.get(i).copied())
+            && i - start <= gap
+            && (a - b).abs() < 1.5
+        {
+            for (k, f) in filled.iter_mut().enumerate().take(i).skip(start) {
+                let t = (k - start + 1) as f32 / (i - start + 1) as f32;
+                *f = Some(a + (b - a) * t);
+            }
+        }
+    }
+    let half = ((smooth_ms / 1000.0 * rate_hz) as usize / 2).max(1);
+    (0..filled.len())
+        .map(|k| {
+            filled[k]?;
+            let w = &filled[k.saturating_sub(half)..(k + half + 1).min(filled.len())];
+            let (sum, n) = w.iter().flatten().fold((0.0, 0), |(s, n), v| (s + v, n + 1));
+            Some(sum / n as f32)
+        })
+        .collect()
+}
+
+/// Cut a center-pitch track into notes: a new note starts when the pitch moves more than
+/// `split` semitones from the current note and stays there for `hold_ms`; notes shorter than
+/// `min_ms` are dropped.
+/// `smooth_ms` is the smoothing used for `center`: a jump between notes becomes a ramp that
+/// long, so shorter notes wedged directly between two others are ramp artifacts and get folded
+/// into their neighbors.
+pub fn segment_notes(center: &[Option<f32>], rate_hz: f32, split: f32, hold_ms: f32, min_ms: f32, smooth_ms: f32) -> Vec<PitchSegment> {
+    let hold = ((hold_ms / 1000.0 * rate_hz) as usize).max(1);
+    let min_len = (min_ms / 1000.0 * rate_hz) as usize;
+    let mut out = Vec::new();
+    let finish = |out: &mut Vec<PitchSegment>, start: usize, end: usize| {
+        if end > start && end - start >= min_len {
+            let mut v: Vec<f32> = center[start..end].iter().flatten().copied().collect();
+            if !v.is_empty() {
+                let mid = v.len() / 2;
+                let m = *v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1;
+                out.push(PitchSegment { start, end, midi: m.round() as i32 });
+            }
+        }
+    };
+    let mut cur: Option<(usize, f32)> = None; // (start, reference pitch)
+    let mut away = 0usize;
+    for (i, c) in center.iter().enumerate() {
+        match (c, cur) {
+            (None, Some((s, _))) => {
+                finish(&mut out, s, i - away);
+                cur = None;
+                away = 0;
+            }
+            (Some(p), None) => cur = Some((i, *p)),
+            (Some(p), Some((s, r))) => {
+                if (p - r).abs() > split {
+                    away += 1;
+                    if away >= hold {
+                        let split_at = i + 1 - away;
+                        finish(&mut out, s, split_at);
+                        cur = Some((split_at, *p));
+                        away = 0;
+                    }
+                } else {
+                    away = 0;
+                    // Let the reference follow slow drift (e.g. a scoop into the note).
+                    cur = Some((s, r + (p - r) * 0.05));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    if let Some((s, _)) = cur {
+        finish(&mut out, s, center.len());
+    }
+    let ramp = (smooth_ms / 1000.0 * rate_hz) as usize;
+    let mut i = 1;
+    while i + 1 < out.len() {
+        let (prev, cur, next) = (out[i - 1], out[i], out[i + 1]);
+        if cur.end - cur.start < ramp && prev.end == cur.start && cur.end == next.start {
+            let mid = cur.start + (cur.end - cur.start) / 2;
+            out[i - 1].end = mid;
+            out[i + 1].start = mid;
+            out.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod vibrato_tests {
+    use super::*;
+
+    #[test]
+    fn wide_vibrato_stays_one_note() {
+        // A4 with ±80 cents vibrato at 5.5 Hz for 2 s, then C5 for 1 s (100 points/s).
+        let pts: Vec<Pitch> = (0..300)
+            .map(|i| {
+                let t = i as f32 / 100.0;
+                let base = if t < 2.0 { 69.0 } else { 72.0 };
+                let midi = base + 0.8 * (2.0 * std::f32::consts::PI * 5.5 * t).sin();
+                Pitch { f0: 440.0 * 2f32.powf((midi - 69.0) / 12.0), confidence: 0.6 }
+            })
+            .collect();
+        let c = pitch_center(&pts, 100.0, 0.05, 180.0, 60.0);
+        let segs = segment_notes(&c, 100.0, 0.6, 60.0, 80.0, 180.0);
+        let notes: Vec<i32> = segs.iter().map(|s| s.midi).collect();
+        assert_eq!(notes, vec![69, 72], "segments: {segs:?}");
+    }
+}

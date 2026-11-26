@@ -1,6 +1,7 @@
 mod analysis;
 mod app;
 mod audio;
+mod chords;
 mod config;
 mod gpu;
 mod layout;

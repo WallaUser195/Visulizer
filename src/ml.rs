@@ -38,6 +38,77 @@ pub struct DeepNote {
     pub stem: usize,
 }
 
+/// Committed tempo from the beat model's output. The model sometimes switches between
+/// counting quarter and eighth notes; downbeats (bar starts) are steadier, so the tempo comes
+/// from bar length ÷ beats per bar, and a different tempo has to persist to take over.
+#[derive(Clone, Debug, Default)]
+pub struct DeepTempo {
+    /// Beat period in frames (0 = not locked yet).
+    pub period: f64,
+    pub beats_per_bar: u32,
+    pub locked: bool,
+    candidate: f64,
+    streak: u32,
+}
+
+impl DeepTempo {
+    pub fn bpm(&self) -> f32 {
+        if self.period > 0.0 { (60.0 * crate::audio::DEEP_RATE as f64 / self.period) as f32 } else { 0.0 }
+    }
+
+    fn update(&mut self, beats: &[(u64, bool)]) {
+        let Some(&(newest, _)) = beats.last() else { return };
+        let rate = crate::audio::DEEP_RATE as u64;
+        let median = |mut v: Vec<u64>| -> Option<f64> {
+            if v.is_empty() {
+                return None;
+            }
+            v.sort_unstable();
+            Some(v[v.len() / 2] as f64)
+        };
+        let recent: Vec<u64> = beats.iter().filter(|b| b.0 + 8 * rate >= newest).map(|b| b.0).collect();
+        let Some(ibi) = median(recent.windows(2).map(|w| w[1] - w[0]).collect()) else { return };
+        let downs: Vec<u64> = beats.iter().filter(|b| b.1 && b.0 + 16 * rate >= newest).map(|b| b.0).collect();
+        let bar = median(downs.windows(2).map(|w| w[1] - w[0]).collect());
+        // Candidate beat period: bar ÷ (committed) beats per bar when bars are known.
+        let bpb = if self.locked && self.beats_per_bar > 0 {
+            self.beats_per_bar
+        } else {
+            bar.map_or(4, |b| ((b / ibi).round() as u32).clamp(2, 8))
+        };
+        let period = bar.map_or(ibi, |b| b / bpb as f64);
+        let near = |a: f64, b: f64, tol: f64| (a / b - 1.0).abs() < tol;
+        if !self.locked {
+            if self.candidate > 0.0 && near(period, self.candidate, 0.04) {
+                self.streak += 1;
+            } else {
+                (self.candidate, self.streak) = (period, 1);
+            }
+            if self.streak >= 2 {
+                (self.period, self.beats_per_bar, self.locked, self.streak) = (period, bpb, true, 0);
+            }
+        } else if near(period, self.period, 0.04) {
+            self.period += (period - self.period) * 0.25;
+            self.streak = 0;
+        } else {
+            // Half/double/triplet changes are usually the model wavering: need ~10 s of them.
+            let ratio = period / self.period;
+            let related = [2.0, 0.5, 1.5, 2.0 / 3.0, 3.0, 1.0 / 3.0].iter().any(|r| near(ratio, *r, 0.06));
+            let needed = if related { 5 } else { 3 };
+            if near(period, self.candidate, 0.04) {
+                self.streak += 1;
+            } else {
+                (self.candidate, self.streak) = (period, 1);
+            }
+            if self.streak >= needed {
+                self.period = period;
+                self.beats_per_bar = bar.map_or(self.beats_per_bar, |b| ((b / period).round() as u32).clamp(2, 8));
+                self.streak = 0;
+            }
+        }
+    }
+}
+
 /// Results from the worker, by absolute frame.
 #[derive(Default)]
 pub struct DeepShared {
@@ -56,6 +127,7 @@ pub struct DeepShared {
     pub notes: Vec<DeepNote>,
     /// (frame, is downbeat)
     pub beats: Vec<(u64, bool)>,
+    pub tempo: DeepTempo,
     /// Musical analysis (onsets, drum hits) of the drum stem alone.
     pub drums: MusicShared,
 }
@@ -287,6 +359,8 @@ fn read_results(stdout: impl Read, shared: Arc<Mutex<AnalysisShared>>) {
                     d.beats.push((b, down));
                 }
                 d.beats.sort_by_key(|b| b.0);
+                let beats = d.beats.clone();
+                d.tempo.update(&beats);
             }
             _ => {}
         }

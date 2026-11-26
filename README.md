@@ -88,6 +88,18 @@ normally and the Deep delay when Deep is on, so your effects still apply. With t
 closed, an excluded Spotify skips Easy Effects. If something takes the app back, the Deep status
 in the top bar turns red; hover it for what to do.
 
+**Hear** (next to the Deep button): listen to one separated stem instead of the mix (vocals,
+drums, bass or other), in sync with the visuals, to hear what the models are working with.
+
+**Piano roll:** **Join gaps** and **Shortest note** steady the notes; **Chords** shows the
+recognized chord as tinted bands with names, the current chord in the corner, and dots on its
+keys (**7th, dim and sus chords** and **Chord steadiness** tune it).
+
+**Pitch view (vocals):** notes are decided on the pitch averaged over **Vibrato smoothing**
+(about one vibrato cycle), using the Deep delay to look slightly ahead, so wide vibrato stays
+one note; the tuner shows the vibrato depth. **Min confidence** is how sure the pitch tracker
+must be before a point is drawn; with the vocal stem, very low values (~0.01–0.05) work best.
+
 **Choosing what's shown where (Deep mode):**
 - **Piano** (Notes mode): switch the **Vocals**, **Bass** and **Other instruments** parts on or
   off, take vocal notes from the vocal pitch tracker (most accurate) or the note model, and

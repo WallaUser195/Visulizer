@@ -65,6 +65,9 @@ struct State {
     deep: Option<Deep>,
     /// Deep mode's delay while it's on.
     deep_delay: Option<f32>,
+    /// Stem to hear instead of the mix (Deep mode debug listening).
+    monitor: Option<usize>,
+    analysis: Arc<Mutex<crate::analysis::AnalysisShared>>,
 }
 
 pub(super) fn run(
@@ -73,6 +76,7 @@ pub(super) fn run(
     analysis_tx: crossbeam_channel::Sender<AnalysisMsg>,
     initial: SourceSel,
     repaint: Box<dyn Fn() + Send>,
+    analysis: Arc<Mutex<crate::analysis::AnalysisShared>>,
 ) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("create main loop")?;
@@ -92,6 +96,8 @@ pub(super) fn run(
         _metadata_listener: None,
         deep: None,
         deep_delay: None,
+        monitor: None,
+        analysis,
     }));
     state.borrow_mut().reconcile();
 
@@ -156,6 +162,13 @@ pub(super) fn run(
         move |cmd| match cmd {
             Command::Select(sel) => state.borrow_mut().select(sel),
             Command::Deep(delay) => state.borrow_mut().set_deep(delay),
+            Command::Monitor(stem) => {
+                let mut s = state.borrow_mut();
+                s.monitor = stem;
+                if let Some(d) = s.deep.as_mut() {
+                    d.set_monitor(stem);
+                }
+            }
             Command::Quit => ml.quit(),
         }
     });
@@ -284,8 +297,11 @@ impl State {
         // Analysis now comes from our sink, not the tap.
         self.disconnect();
         let ee = self.easyeffects().map(|n| n.serial.to_string());
-        match deep::start(&self.core, self.deep_delay.unwrap_or(0.0), &self.analysis_tx, ee) {
-            Ok(deep) => self.deep = Some(deep),
+        match deep::start(&self.core, self.deep_delay.unwrap_or(0.0), &self.analysis_tx, ee, self.analysis.clone()) {
+            Ok(mut deep) => {
+                deep.set_monitor(self.monitor);
+                self.deep = Some(deep);
+            }
             Err(e) => self.set_status(StreamStatus::Error(format!("Routing: {e:#}"))),
         }
     }
@@ -440,7 +456,7 @@ impl State {
         let stream = pw::stream::StreamRc::new(self.core.clone(), "visualizer-capture", props)?;
         let (producer, consumer) = rtrb::RingBuffer::<f32>::new(RING_SAMPLES);
         let rate = Arc::new(AtomicU32::new(0));
-        let _ = self.analysis_tx.send(AnalysisMsg::NewStream { consumer, rate: rate.clone() });
+        let _ = self.analysis_tx.send(AnalysisMsg::NewStream { consumer, rate: rate.clone(), base: Default::default() });
 
         let data = StreamData { producer, channels: 2, rate, shared: self.shared.clone(), label: target.label.clone() };
         let listener = stream

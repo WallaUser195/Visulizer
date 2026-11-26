@@ -26,7 +26,7 @@ impl Beat {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
         let theme = cx.theme;
         let c = &theme.colors;
-        let (tempo, beats, onset, now, hop_rate, hops) = {
+        let (tempo, beats, onset, now, hop_rate, hops, deep_bar) = {
             let a = cx.analysis.lock();
             let m = &a.music;
             let n = (self.graph_secs * m.hop_rate) as usize;
@@ -39,23 +39,33 @@ impl Beat {
             let mut heard: Vec<f64> = m.beats.iter().copied().filter(|b| *b <= now).collect();
             // Deep mode: beats and downbeats from the beat model.
             let now_frame = a.now_frame();
-            if a.delay_frames > 0 && a.deep.covers(now_frame) && a.deep.beats.len() >= 3 {
-                let to_hop = |f: u64| f.saturating_sub(m.base_frame) as f64 / crate::music::HOP as f64;
-                let b: Vec<(u64, bool)> = a.deep.beats.iter().copied().filter(|b| b.0 <= now_frame).collect();
-                if b.len() >= 3 {
-                    let mut gaps: Vec<u64> = b.windows(2).rev().take(8).map(|w| w[1].0 - w[0].0).collect();
-                    gaps.sort_unstable();
-                    let median = gaps[gaps.len() / 2].max(1) as f32;
-                    tempo.period = median / crate::music::HOP as f32;
-                    tempo.bpm = 60.0 * crate::audio::DEEP_RATE as f32 / median;
+            let mut bar_len = None;
+            let dt = &a.deep.tempo;
+            if a.delay_frames > 0 && a.deep.covers(now_frame) && dt.locked {
+                // Beat grid from the committed tempo, anchored on the latest heard downbeat (or
+                // beat): steady even when the model's own beats waver.
+                let to_hop = |f: f64| (f - m.base_frame as f64) / crate::music::HOP as f64;
+                let anchor = a
+                    .deep
+                    .beats
+                    .iter()
+                    .rev()
+                    .find(|b| b.1 && b.0 <= now_frame)
+                    .or_else(|| a.deep.beats.iter().rev().find(|b| b.0 <= now_frame))
+                    .map(|b| b.0 as f64);
+                if let Some(anchor) = anchor {
+                    let p = dt.period;
+                    let window = (self.graph_secs * crate::audio::DEEP_RATE as f32) as f64;
+                    let k_now = ((now_frame as f64 - anchor) / p).floor();
+                    heard = ((k_now - window / p).floor() as i64..=k_now as i64).map(|k| to_hop(anchor + k as f64 * p)).collect();
+                    tempo.period = (p / crate::music::HOP as f64) as f32;
+                    tempo.bpm = dt.bpm();
                     tempo.confidence = 1.0;
-                    // Bar position from the last downbeat.
-                    let since_down = b.iter().rev().take_while(|x| !x.1).count() as u64;
-                    tempo.count = since_down + 1;
-                    heard = b.iter().map(|x| to_hop(x.0)).collect();
+                    tempo.count = k_now.max(0.0) as u64 % dt.beats_per_bar.max(1) as u64 + 1;
+                    bar_len = Some(dt.beats_per_bar.max(1) as u64);
                 }
             }
-            (tempo, heard, onset, now, m.hop_rate.max(1.0), now.floor() as u64 + 1)
+            (tempo, heard, onset, now, m.hop_rate.max(1.0), now.floor() as u64 + 1, bar_len)
         };
         let painter = ui.painter_at(rect);
         let area = Rect::from_min_max(pos2(rect.left(), rect.top() + GRIP_CLEARANCE), rect.max).shrink(6.0);
@@ -78,7 +88,8 @@ impl Beat {
         let last = beats.last().copied();
         let since_ms = last.map_or(f32::MAX, |b| ((now - b) / hop_rate as f64 * 1000.0) as f32);
         let pulse = if has_tempo { (1.0 - since_ms / self.pulse_ms.max(1.0)).clamp(0.0, 1.0) } else { 0.0 };
-        let per_bar = self.beats_per_bar.round().max(1.0) as u64;
+        // Deep mode detects the bar length; otherwise the setting decides.
+        let per_bar = deep_bar.unwrap_or(self.beats_per_bar.round().max(1.0) as u64);
         let beat_in_bar = tempo.count.saturating_sub(1) % per_bar;
         let downbeat = beat_in_bar == 0;
         let graph_h = if self.show_graph { (area.height() * 0.4).max(30.0) } else { 0.0 };

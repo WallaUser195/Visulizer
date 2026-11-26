@@ -104,6 +104,8 @@ pub enum Command {
     Select(SourceSel),
     /// Deep mode on (with this delay in seconds) or off.
     Deep(Option<f32>),
+    /// Hear one stem instead of the mix (Deep mode), or the mix again.
+    Monitor(Option<usize>),
     Quit,
 }
 
@@ -117,6 +119,7 @@ impl AudioHandle {
     pub fn start(
         initial: SourceSel,
         analysis_tx: crossbeam_channel::Sender<AnalysisMsg>,
+        analysis: Arc<Mutex<crate::analysis::AnalysisShared>>,
         repaint: impl Fn() + Send + 'static,
     ) -> Self {
         let shared = Arc::new(Mutex::new(AudioShared::default()));
@@ -126,7 +129,7 @@ impl AudioHandle {
             std::thread::Builder::new()
                 .name("pipewire".into())
                 .spawn(move || {
-                    if let Err(e) = pw::run(rx, shared.clone(), analysis_tx, initial, Box::new(repaint)) {
+                    if let Err(e) = pw::run(rx, shared.clone(), analysis_tx, initial, Box::new(repaint), analysis) {
                         log::error!("pipewire thread failed: {e:#}");
                         shared.lock().status = StreamStatus::Error(format!("PipeWire: {e:#}"));
                     }
@@ -142,6 +145,10 @@ impl AudioHandle {
 
     pub fn set_deep(&self, delay_secs: Option<f32>) {
         let _ = self.tx.send(Command::Deep(delay_secs));
+    }
+
+    pub fn set_monitor(&self, stem: Option<usize>) {
+        let _ = self.tx.send(Command::Monitor(stem));
     }
 }
 

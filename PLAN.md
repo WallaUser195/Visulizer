@@ -151,6 +151,17 @@ Notes from Phase 2:
 - Next: tune on real songs; consider a trained drum-transcription model on the drum stem;
   per-stem spectrogram/chroma; key from the harmonic stems
 
+### v0.9 feedback round ✅
+- [x] Deep tempo: committed, from downbeat bar length ÷ beats per bar; half/double needs ~10 s;
+      beat grid drawn from the committed tempo
+- [x] Vibrato-aware vocal notes (centered smoothing + hysteresis + look-ahead into the delay)
+- [x] Piano roll: steadier notes (join gaps, shortest note), faster default (3 s)
+- [x] Spectrogram "loudest only": density limit keeps loud, dense masters readable
+- [x] CJK font fallback (song titles)
+- [x] Hear a stem (sample-aligned through the delay line)
+- [x] Chord recognition (templates + Viterbi) shown on the piano roll and keys
+- Open: which other modules misbehave on very loud songs (needs examples)
+
 ### Phase 4 — Listening mode
 - [ ] Widget/overlay mode (transparent, borderless, always on top)
 - [ ] Beat-synced theme effects, preset switching, chord display

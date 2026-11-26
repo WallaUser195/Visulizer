@@ -47,6 +47,9 @@ pub struct Spectrogram {
     pub mode: Mode,
     /// "Loudest only": how far below each moment's loudest sound is still shown.
     pub focus_db: f32,
+    /// "Loudest only": at most this fraction of frequencies shows at any moment. Keeps dense,
+    /// heavily compressed (loud) masters readable.
+    pub density: f32,
     /// Keep only spectral peaks (local maxima): notes become sharp lines.
     pub peaks_only: bool,
     /// Contrast curve; above 1 darkens the quiet end.
@@ -74,6 +77,7 @@ impl Default for Spectrogram {
             show_grid: true,
             mode: Mode::Loudest,
             focus_db: 30.0,
+            density: 0.05,
             peaks_only: true,
             contrast: 1.5,
             auto_gain: true,
@@ -104,9 +108,12 @@ impl Clone for Runtime {
     }
 }
 
-/// Encode one slice as RGBA8: R = level, G = level relative to the slice's loudest bin (with
-/// slope applied), B = 255 on spectral peaks (local maxima).
-fn encode_slice(mags: &[f32], bin_hz: f32, slope: f32) -> Vec<u8> {
+/// Encode one slice as RGBA8: R = level; G = "loudest only" brightness (0 below the threshold,
+/// rising to 1 at the slice's loudest bin, slope applied); B = 255 on spectral peaks.
+///
+/// The threshold is the stricter of "within `focus` dB of the loudest" and "in the loudest
+/// `density` fraction of bins", so dense loud masters don't flood the display.
+fn encode_slice(mags: &[f32], bin_hz: f32, slope: f32, focus: f32, density: f32) -> Vec<u8> {
     let enc = |d: f32| (((d - DB_FLOOR) / -DB_FLOOR).clamp(0.0, 1.0) * 255.0).round() as u8;
     let sloped: Vec<f32> = mags
         .iter()
@@ -116,10 +123,15 @@ fn encode_slice(mags: &[f32], bin_hz: f32, slope: f32) -> Vec<u8> {
     // Loudest bin above 20 Hz decides what "loud" means for this moment.
     let first = (20.0 / bin_hz).ceil() as usize;
     let max = sloped.iter().skip(first).copied().fold(f32::MIN, f32::max);
+    let mut sorted: Vec<f32> = sloped.iter().skip(first).copied().collect();
+    let k = ((sorted.len() as f32 * (1.0 - density.clamp(0.001, 1.0))) as usize).min(sorted.len().saturating_sub(1));
+    let pct = if sorted.is_empty() { max } else { *sorted.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1 };
+    let threshold = (max - focus.max(1.0)).max(pct).min(max - 0.5);
     let mut out = Vec::with_capacity(mags.len() * 4);
     for i in 0..mags.len() {
         let peak = i > 0 && i + 1 < mags.len() && mags[i] >= mags[i - 1] && mags[i] >= mags[i + 1];
-        out.extend_from_slice(&[enc(mags[i]), enc(sloped[i] - max), if peak { 255 } else { 0 }, 255]);
+        let t = ((sloped[i] - threshold) / (max - threshold)).clamp(0.0, 1.0);
+        out.extend_from_slice(&[enc(mags[i]), (t * 255.0).round() as u8, if peak { 255 } else { 0 }, 255]);
     }
     out
 }
@@ -179,7 +191,7 @@ impl Spectrogram {
                             pcm.push(idx.and_then(|i| rt.frames.get(i)).map_or(0.0, |fr| self.channel.sample(*fr, 0)));
                         }
                         analyzer.magnitudes_db(pcm.into_iter(), &mut rt.mags);
-                        let row = encode_slice(&rt.mags[..bins], rate as f32 / n_fft as f32, self.slope_db_oct);
+                        let row = encode_slice(&rt.mags[..bins], rate as f32 / n_fft as f32, self.slope_db_oct, self.focus_db, self.density);
                         rt.head = (rt.head + 1) % SLICES as u32;
                         rt.filled = (rt.filled + 1).min(SLICES as u32);
                         slices.push((rt.head, row));
@@ -235,6 +247,10 @@ impl Spectrogram {
         if self.mode == Mode::Loudest {
             slider(ui, "  Focus", &mut self.focus_db, 6.0..=80.0, " dB", 3.0)
                 .on_hover_text("How far below each moment's loudest sound is still shown. Smaller = sharper.");
+            let mut pct = self.density * 100.0;
+            slider(ui, "  Density", &mut pct, 0.5..=30.0, " %", 0.5)
+                .on_hover_text("At most this share of frequencies shows at once. Keeps loud, dense songs readable. Applies to new audio.");
+            self.density = pct / 100.0;
         }
         ui.checkbox(&mut self.peaks_only, "Peaks only (sharp note lines)");
         slider(ui, "Contrast", &mut self.contrast, 0.3..=4.0, "", 0.1);

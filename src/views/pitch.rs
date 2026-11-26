@@ -36,6 +36,11 @@ pub struct PitchView {
     pub note_bars: bool,
     /// Shortest held pitch drawn as a note bar.
     pub min_note_ms: f32,
+    /// Pitch is averaged over this window before deciding notes, so vibrato doesn't split
+    /// or flip them (about one vibrato cycle).
+    pub vibrato_smooth_ms: f32,
+    /// How far (semitones) the averaged pitch must move to start a new note.
+    pub note_change: f32,
     pub fx: FxSettings,
 }
 
@@ -46,10 +51,12 @@ impl Default for PitchView {
             low_note: 36.0,
             high_note: 84.0,
             history_secs: 8.0,
-            min_confidence: 0.35,
+            min_confidence: 0.05,
             show_tuner: true,
             note_bars: true,
             min_note_ms: 90.0,
+            vibrato_smooth_ms: 180.0,
+            note_change: 0.6,
             fx: FxSettings::default(),
         }
     }
@@ -64,7 +71,9 @@ impl PitchView {
         let theme = cx.theme;
         let ppp = ui.ctx().pixels_per_point();
         let (lo, hi) = (self.low_note.round(), self.high_note.round().max(self.low_note.round() + 6.0));
-        let (pitches, hop_rate) = {
+        // `ahead`: pitch just after now. Deep mode already knows it (the audio is delayed), so
+        // note decisions near "now" can use it instead of guessing.
+        let (pitches, ahead, hop_rate) = {
             let a = cx.analysis.lock();
             let m = &a.music;
             let n = (self.history_secs * m.hop_rate) as usize;
@@ -77,17 +86,14 @@ impl PitchView {
             // Deep mode: the vocal pitch model on the separated vocal stem (100 values/s).
             if self.source == Source::Melody && a.delay_frames > 0 && a.deep.covers(now_frame) && !a.deep.vocals.is_empty() {
                 let n = (self.history_secs * 100.0) as usize;
-                let heard: Vec<Pitch> = a
-                    .deep
-                    .vocals
-                    .iter()
-                    .filter(|v| v.0 <= now_frame)
-                    .map(|&(_, f0, c)| Pitch { f0, confidence: c })
-                    .collect();
-                (heard[heard.len().saturating_sub(n)..].to_vec(), 100.0)
+                let to_pitch = |&(_, f0, c): &(u64, f32, f32)| Pitch { f0, confidence: c };
+                let heard: Vec<Pitch> = a.deep.vocals.iter().filter(|v| v.0 <= now_frame).map(to_pitch).collect();
+                let lookahead = now_frame + crate::audio::DEEP_RATE as u64 / 2;
+                let ahead: Vec<Pitch> = a.deep.vocals.iter().filter(|v| v.0 > now_frame && v.0 <= lookahead).map(to_pitch).collect();
+                (heard[heard.len().saturating_sub(n)..].to_vec(), ahead, 100.0)
             } else {
                 let p: Vec<_> = m.recent(src, a.now_hop(), n);
-                (p, m.hop_rate.max(1.0))
+                (p, Vec::new(), m.hop_rate.max(1.0))
             }
         };
 
@@ -118,39 +124,38 @@ impl PitchView {
         let y_of = |midi: f32| -> f32 { -1.0 + 2.0 * ((midi - lo + 0.5) / (hi - lo + 1.0)) };
         let width = theme.pitch.line_width * ppp;
         let mut layers = Vec::new();
-        // Note bars: runs of the same rounded note held long enough.
-        if self.note_bars {
-            let min_len = (self.min_note_ms / 1000.0 * hop_rate).max(1.0) as usize;
-            let row = 2.0 / (hi - lo + 1.0);
-            let mut bars = Vec::new();
-            let mut i = 0;
-            while i < pitches.len() {
-                let note = |p: &Pitch| (p.f0 > 0.0 && p.confidence >= self.min_confidence).then(|| hz_to_midi(p.f0).round() as i32);
-                let Some(n) = note(&pitches[i]) else {
-                    i += 1;
-                    continue;
-                };
-                let mut j = i + 1;
-                while j < pitches.len() && note(&pitches[j]) == Some(n) {
-                    j += 1;
-                }
-                if j - i >= min_len {
-                    let mut c = theme.notes[n.rem_euclid(12) as usize].f32();
-                    c[3] *= 0.45;
-                    let y0 = -1.0 + (n as f32 - lo) * row;
-                    bars.push(Bar { rect: [x_of(i), y0 + row * 0.1, x_of(j - 1), y0 + row * 0.9], color: c });
-                }
-                i = j;
+        // Notes: average out vibrato, then cut into notes (using the look-ahead too).
+        let ext: Vec<Pitch> = pitches.iter().chain(ahead.iter()).copied().collect();
+        let center = crate::music::pitch_center(&ext, hop_rate, self.min_confidence, self.vibrato_smooth_ms, 60.0);
+        let segments = crate::music::segment_notes(&center, hop_rate, self.note_change, 60.0, self.min_note_ms, self.vibrato_smooth_ms);
+        let mut note_at: Vec<Option<i32>> = vec![None; pitches.len()];
+        for seg in &segments {
+            for slot in note_at.iter_mut().take(seg.end.min(pitches.len())).skip(seg.start) {
+                *slot = Some(seg.midi);
             }
+        }
+        if self.note_bars {
+            let row = 2.0 / (hi - lo + 1.0);
+            let bars = segments
+                .iter()
+                .filter(|seg| seg.start < pitches.len())
+                .map(|seg| {
+                    let mut c = theme.notes[seg.midi.rem_euclid(12) as usize].f32();
+                    c[3] *= 0.45;
+                    let y0 = -1.0 + (seg.midi as f32 - lo) * row;
+                    let last = seg.end.min(pitches.len()).saturating_sub(1);
+                    Bar { rect: [x_of(seg.start), y0 + row * 0.1, x_of(last), y0 + row * 0.9], color: c }
+                })
+                .collect();
             layers.push(Layer::Bars(BarBatch { bars, gradient: theme.spectrum.gradient.clone(), y_range: [-1.0, 1.0], opacity: 1.0 }));
         }
+        // Pitch curve (vibrato and all), colored by the note it belongs to.
         let mut run: Option<(i32, LineBatch)> = None;
         let mut prev_midi: Option<f32> = None;
         for (i, p) in pitches.iter().enumerate() {
             let voiced = p.f0 > 0.0 && p.confidence >= self.min_confidence;
             let midi = if voiced { Some(hz_to_midi(p.f0)) } else { None };
-            // Break the line on silence, on jumps, or when the note changes (new color).
-            let note = midi.map(|m| m.round() as i32);
+            let note = midi.and_then(|m| note_at[i].or(Some(m.round() as i32)));
             let jump = matches!((midi, prev_midi), (Some(a), Some(b)) if (a - b).abs() > 1.5);
             if run.as_ref().map(|r| r.0) != note || jump {
                 if let Some((_, batch)) = run.take()
@@ -161,9 +166,9 @@ impl PitchView {
                 if let Some(n) = note {
                     let color = theme.notes[n.rem_euclid(12) as usize].f32();
                     let mut b = LineBatch::new(color, width, false);
-                    // Continue from the previous point so same-pitch glides stay connected.
+                    // Continue from the previous point so the curve stays connected.
                     if let (Some(pm), false) = (prev_midi, jump) {
-                        b.push(x_of(i.saturating_sub(1)), y_of(pm), p.confidence);
+                        b.push(x_of(i.saturating_sub(1)), y_of(pm), p.confidence.max(0.4));
                     }
                     run = Some((n, b));
                 }
@@ -181,25 +186,31 @@ impl PitchView {
         let fx = self.fx.params(ui, theme, theme.pitch.glow);
         ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(plot, SceneCallback { id, size: size_px(plot, ppp), fx, layers }));
 
-        // Tuner: latest confident pitch, note name and cents off.
+        // Tuner: the current note (vibrato averaged out), cents off it, and vibrato depth.
+        let last = pitches.len().checked_sub(1);
         if self.show_tuner
-            && let Some(p) = pitches.iter().rev().take((0.15 * hop_rate) as usize).find(|p| p.f0 > 0.0 && p.confidence >= self.min_confidence)
+            && let Some(i) = last
+            && let (Some(n), Some(c)) = (note_at[i], center[i])
         {
-            let midi = hz_to_midi(p.f0);
-            let n = midi.round() as i32;
-            let cents = (midi - n as f32) * 100.0;
+            let cents = (c - n as f32) * 100.0;
+            let window = (0.6 * hop_rate) as usize;
+            let dev: Vec<f32> = (i.saturating_sub(window)..=i)
+                .filter_map(|k| {
+                    let p = pitches[k];
+                    (p.f0 > 0.0).then_some(())?;
+                    Some((hz_to_midi(p.f0) - center[k]?) * 100.0)
+                })
+                .collect();
+            let depth = if dev.len() > 5 { (dev.iter().map(|d| d * d).sum::<f32>() / dev.len() as f32).sqrt() * std::f32::consts::SQRT_2 } else { 0.0 };
             let color = theme.notes[n.rem_euclid(12) as usize].c32();
             let big = FontId::proportional(theme.style.font_size * 2.0);
             let pos = plot.right_top() + egui::vec2(-8.0, 6.0);
             painter.text(pos, Align2::RIGHT_TOP, note_name(n), big.clone(), color);
-            let small = FontId::proportional(theme.style.font_size * 0.8);
-            painter.text(
-                pos + egui::vec2(0.0, big.size + 2.0),
-                Align2::RIGHT_TOP,
-                format!("{cents:+.0}¢  {:.1} Hz", p.f0),
-                small,
-                theme.colors.text_dim.c32(),
-            );
+            let mut info = format!("{cents:+.0}¢");
+            if depth > 15.0 {
+                info += &format!("  vibrato ±{depth:.0}¢");
+            }
+            painter.text(pos + egui::vec2(0.0, big.size + 2.0), Align2::RIGHT_TOP, info, FontId::proportional(theme.style.font_size * 0.8), theme.colors.text_dim.c32());
         }
         resp
     }
@@ -215,8 +226,12 @@ impl PitchView {
         slider(ui, "Lowest note", &mut self.low_note, 24.0..=72.0, "", 1.0).on_hover_text(note_name(self.low_note.round() as i32));
         slider(ui, "Highest note", &mut self.high_note, 48.0..=96.0, "", 1.0).on_hover_text(note_name(self.high_note.round() as i32));
         slider(ui, "History", &mut self.history_secs, 2.0..=30.0, " s", 1.0);
-        slider(ui, "Min confidence", &mut self.min_confidence, 0.0..=1.0, "", 0.05)
-            .on_hover_text("Raise to hide shaky estimates (common on full mixes).");
+        slider(ui, "Min confidence", &mut self.min_confidence, 0.0..=1.0, "", 0.01)
+            .on_hover_text("How sure the pitch tracker must be before a point is drawn. Low values show more (including breaths and noise); raise it if the line wanders.");
+        slider(ui, "Vibrato smoothing", &mut self.vibrato_smooth_ms, 0.0..=400.0, " ms", 10.0)
+            .on_hover_text("Notes are decided on the pitch averaged over this window, so vibrato doesn't split or flip them. About one vibrato cycle (150–200 ms) works best.");
+        slider(ui, "Note change", &mut self.note_change, 0.3..=1.5, " st", 0.05)
+            .on_hover_text("How far (in semitones) the averaged pitch must move before it counts as a new note.");
         ui.checkbox(&mut self.show_tuner, "Tuner readout");
         ui.checkbox(&mut self.note_bars, "Note bars (piano roll)");
         ui.add_enabled_ui(self.note_bars, |ui| {

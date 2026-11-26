@@ -28,6 +28,8 @@ pub struct VizApp {
     /// Deep mode is on; the preset to go back to when it's turned off.
     deep: Option<Option<String>>,
     deep_error: Option<String>,
+    /// Stem being listened to instead of the mix (Deep mode debug listening).
+    monitor: crate::views::AudioSource,
     analysis: Analysis,
     saved: (String, String),
     last_save_check: f64,
@@ -149,8 +151,27 @@ fn default_presets() -> Vec<(&'static str, Preset)> {
     ]
 }
 
+/// Add a system font with Japanese/Chinese/Korean glyphs as a fallback (song titles).
+fn install_cjk_fallback(ctx: &egui::Context) {
+    let mut candidates: Vec<std::path::PathBuf> = vec!["/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf".into()];
+    if let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}", "sans-serif:lang=ja"]).output() {
+        candidates.push(String::from_utf8_lossy(&out.stdout).trim().into());
+    }
+    let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
+        log::warn!("no CJK font found; Japanese titles will show as boxes");
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("cjk-fallback".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push("cjk-fallback".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
 impl VizApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
+        install_cjk_fallback(&cc.egui_ctx);
         let rs = cc.wgpu_render_state.as_ref().ok_or("the wgpu renderer is not available")?;
         crate::gpu::init(rs);
         waveform::init_gpu(rs);
@@ -163,7 +184,7 @@ impl VizApp {
 
         let analysis = Analysis::start();
         let ctx = cc.egui_ctx.clone();
-        let audio = AudioHandle::start(config.source.clone(), analysis.tx.clone(), move || ctx.request_repaint());
+        let audio = AudioHandle::start(config.source.clone(), analysis.tx.clone(), analysis.shared.clone(), move || ctx.request_repaint());
 
         let mut config = config;
         let nowplaying = {
@@ -198,6 +219,7 @@ impl VizApp {
             worker: None,
             deep: None,
             deep_error: None,
+            monitor: Default::default(),
             analysis,
             saved,
             last_save_check: 0.0,
@@ -206,6 +228,17 @@ impl VizApp {
         // For testing without clicking: start in Deep mode.
         if std::env::var_os("VISUALIZER_DEEP").is_some() {
             app.set_deep(&cc.egui_ctx, true);
+            // For testing: hear one stem (vocals / drums / bass / other).
+            use crate::views::AudioSource as A;
+            let hear = match std::env::var("VISUALIZER_HEAR").as_deref() {
+                Ok("vocals") => A::Vocals,
+                Ok("drums") => A::Drums,
+                Ok("bass") => A::Bass,
+                Ok("other") => A::Other,
+                _ => A::Mix,
+            };
+            app.monitor = hear;
+            app.audio.set_monitor(hear.stem());
         }
         Ok(app)
     }
@@ -515,6 +548,8 @@ impl VizApp {
             }
         } else if !on && let Some(previous) = self.deep.take() {
             self.audio.set_deep(None);
+            self.monitor = Default::default();
+            self.audio.set_monitor(None);
             self.worker = None; // stops the process
             {
                 let mut a = self.analysis.shared.lock();
@@ -559,6 +594,31 @@ impl VizApp {
             };
             let problem = self.deep_error.is_some() || conflict.is_some() || text.starts_with("Error");
             let col = if problem { colors.clip.c32() } else { colors.text_dim.c32() };
+            // Debug listening: hear what a stem sounds like.
+            let mut hear = self.monitor;
+            use crate::views::AudioSource as A;
+            let label = match hear {
+                A::Mix => "Hear: mix",
+                A::Vocals => "Hear: vocals",
+                A::Drums => "Hear: drums",
+                A::Bass => "Hear: bass",
+                A::Other => "Hear: other",
+            };
+            let label = if hear == A::Mix { RichText::new(label) } else { RichText::new(label).color(colors.warn.c32()) };
+            ui.menu_button(label, |ui| {
+                for (v, name) in [(A::Mix, "Mix (normal)"), (A::Vocals, "Vocals only"), (A::Drums, "Drums only"), (A::Bass, "Bass only"), (A::Other, "Other instruments only")] {
+                    if ui.selectable_label(hear == v, name).clicked() {
+                        hear = v;
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Listen to one separated stem instead of the mix, to hear what the models are working with.");
+            if hear != self.monitor {
+                self.monitor = hear;
+                self.audio.set_monitor(hear.stem());
+            }
             if problem {
                 // Long explanations go in the tooltip; the bar shows a short version.
                 ui.label(RichText::new("Deep mode can't route the audio — hover").small().color(col)).on_hover_text(text);
