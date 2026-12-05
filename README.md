@@ -20,20 +20,23 @@ The app opens on a start screen; **Modes** (top bar, left) comes back to it.
   space), so a file opens instantly the second time. Uses the stem model from Settings → Deep
   mode and switches to the same preset as Deep mode.
 
-- **Study**: open a song (or press **Study** in file mode's top bar) and check its analysis step
-  by step while it plays, with a click on the beats (higher click = beat 1): **tempo** (as
-  detected / double / half), **bars** (beats per bar, move beat 1 earlier or later), **key**
-  (pick one, or its relative major/minor), **sections** (detected repeats are labelled A, B, C…;
-  rename, join, or split at the current bar; click a time to jump there) and which **parts** to
-  write out. Mark each step **Looks right**. Corrections are saved per song in
-  `~/.local/share/visualizer/projects/` and also apply when the song is opened in File mode.
-  Sections show on the song overview. (Chord charts and simple sheet music come next.)
+- **Study**: like File, plus the study layout. In both, the **Check the song** panel (right;
+  **Hide**, or **Check** in the top bar) walks through the analysis one step at a time while it
+  plays, with a click on the beats (higher click = beat 1; on/off and volume at the top):
+  **Tempo** (half / as found / double), **Bars** (beats per bar, move beat 1), **Key** (choose,
+  or try the relative major/minor), **Sections** (repeats are labelled A, B, C…; rename, join,
+  add one at the current bar, click a time to play from there) and **Parts** to write out.
+  The top shows the current bar, beat and section large; the numbered stepper jumps between
+  steps; **Looks right, next** marks a step checked. Corrections are saved per song in
+  `~/.local/share/visualizer/projects/`. Sections show on the song overview. (Chord charts
+  and simple sheet music come next.)
 
 | File / Study | Action |
 |---|---|
 | **Space** / play button | Play / pause (at the end: play from the start) |
 | **← / →** | Back / forward 5 s |
 | Song overview (bottom) | Click or drag to seek |
+| **Speed** (bottom bar) | 0.5× – 1.25×, pitch stays the same |
 | **Open…** (top bar) | Open another file (recent files are on the start screen) |
 
 ## Controls
@@ -136,7 +139,9 @@ a loading bar until the delayed sound starts.
 **Join gaps** and **Shortest note** steady the notes. **Chords**: notes that belong to the current
 chord get a dot (on the roll and on the keys), the chord's name shows in the corner while it's
 clear, and with **Color by: Part** chord notes take the chord's color. In Deep mode chords look
-1.5 s ahead, so they change less and only show where the harmony is clear.
+1.5 s ahead (File / Study: 4 s), so they change less and only show where the harmony is clear;
+there they're found per beat, so quick changes (every two beats, or one) are caught. With
+Color by: Part, notes split by part always show their part colors.
 
 **Pitch view** follows **Vocals**, the **Bass line**, the **Lead melody** (highest instrument
 note), **Guitar** or **Piano** (6 stems), or a **Solo** instrument; Deep mode uses the separated stems. **Auto range** fits the

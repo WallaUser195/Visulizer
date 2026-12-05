@@ -27,6 +27,10 @@ pub struct Config {
     pub deep_model: String,
     /// File mode: recently opened files, newest first.
     pub recent_files: Vec<PathBuf>,
+    /// File / Study mode: show the "Check the song" panel.
+    pub check_panel: bool,
+    /// File / Study mode: playback speed.
+    pub play_speed: f32,
 }
 
 impl Default for Config {
@@ -40,6 +44,8 @@ impl Default for Config {
             deep_preset: "Deep".into(),
             deep_model: crate::ml::MODELS[0].0.into(),
             recent_files: Vec::new(),
+            check_panel: true,
+            play_speed: 1.0,
         }
     }
 }

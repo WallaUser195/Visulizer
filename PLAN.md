@@ -234,6 +234,12 @@ Steps:
       transport overview; Study preset. Worker file analysis is now incremental (missing
       stages only). All-In-One skipped: natten has no wheel for our torch.
       Later: tap tempo; tempo changes within a song; sections from chords once 5c exists.
+- [x] v0.15 feedback: check panel open by default (Hide / Check toggle) and redesigned (large
+      now-card, numbered stepper, one step at a time, filled choice buttons, summary list);
+      chords per beat in Deep/File (catches two-beat changes; file mode looks 4 s ahead);
+      split notes keep part colors with a pixel gap; playback speed 0.5–1.25× with
+      pitch-preserving WSOLA in the player (click keeps its pitch); seeks build the new
+      history aside and swap it in at once (no visible fill-up)
 - [ ] 5b "Will it work" report: beat steadiness, pitch clarity, tonality, separation quality →
       plain verdict per part (e.g. "chords good, vocal melody unclear").
 - [ ] 5c Chord chart view: bars in rows, one chord per bar/half bar, section labels, current

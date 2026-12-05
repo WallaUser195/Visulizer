@@ -252,7 +252,43 @@ impl Piano {
                 }
             }
             // Chords over the roll window (plus a little before, for smoothing).
-            let chords = if self.show_chords && self.mode == Mode::Notes {
+            let settings = crate::chords::Settings { rich: self.rich_chords, stickiness: self.chord_stickiness };
+            let chords = if self.show_chords && self.mode == Mode::Notes && deep && a.deep.beats.len() >= 4 {
+                // One chord per beat at most, between the model's (or the study grid's) beats.
+                // File mode looks further ahead (everything is known); Deep mode as far as
+                // results go.
+                let rate = crate::audio::DEEP_RATE as f64;
+                let back = ((self.roll_secs as f64 + 2.0) * rate) as u64;
+                let ahead = if a.deep.file.is_some() {
+                    (CHORD_AHEAD_FILE_SECS * rate) as u64
+                } else {
+                    a.deep.stems_end.saturating_sub(now_frame).min((CHORD_AHEAD_DEEP_SECS * rate) as u64)
+                };
+                let (lo, hi) = (now_frame.saturating_sub(back), now_frame + ahead);
+                let beats: Vec<u64> = a.deep.beats.iter().map(|b| b.0).filter(|&f| f >= lo && f <= hi).collect();
+                let mut frames = vec![crate::chords::ChromaFrame::default(); beats.len().saturating_sub(1)];
+                if !frames.is_empty() {
+                    let (b0, b1) = (beats[0], beats[beats.len() - 1]);
+                    // Instruments and bass notes (vocals are melody, not harmony).
+                    for n in a.deep.notes.iter().filter(|n| n.stem != STEM_VOCALS && n.end > b0 && n.start < b1) {
+                        let pc = n.midi.rem_euclid(12) as usize;
+                        let first = beats.partition_point(|&b| b <= n.start).saturating_sub(1);
+                        for k in first..frames.len() {
+                            if beats[k] >= n.end {
+                                break;
+                            }
+                            let overlap = n.end.min(beats[k + 1]).saturating_sub(n.start.max(beats[k])) as f32 / rate as f32;
+                            let f = &mut frames[k];
+                            if n.stem == STEM_BASS { f.bass[pc] += overlap * n.amp } else { f.treble[pc] += overlap * n.amp }
+                        }
+                    }
+                }
+                let to_hop = |f: u64| f.saturating_sub(m.base_frame) / crate::music::HOP as u64;
+                crate::chords::spans(&frames, &settings, 1, CHORD_MIN_SCORE)
+                    .into_iter()
+                    .map(|sp| (to_hop(beats[sp.start]), to_hop(beats[sp.end]), sp.chord))
+                    .collect::<Vec<_>>()
+            } else if self.show_chords && self.mode == Mode::Notes {
                 let win = (0.2 * m.hop_rate).max(1.0) as u64;
                 let span = ((self.roll_secs + 2.0) * m.hop_rate) as u64;
                 // Deep mode: also look up to 1.5 s ahead (already analyzed, not yet heard), so the
@@ -298,9 +334,8 @@ impl Piano {
                         }
                     }
                 }
-                let settings = crate::chords::Settings { rich: self.rich_chords, stickiness: self.chord_stickiness };
                 // Chords last at least ~0.6 s, and only clear matches are shown.
-                crate::chords::spans(&frames, &settings, 3, 0.75)
+                crate::chords::spans(&frames, &settings, 3, CHORD_MIN_SCORE)
                     .into_iter()
                     .map(|sp| ((k_start + sp.start as u64) * win, (k_start + sp.end as u64) * win, sp.chord))
                     .collect::<Vec<_>>()
@@ -369,13 +404,14 @@ impl Piano {
                     let x0 = k0 + pad + w * seg.slice as f32;
                     let y0 = -1.0 + 2.0 * ((now_hop - seg.end) / span) as f32;
                     let y1 = -1.0 + 2.0 * ((now_hop - seg.start) / span) as f32;
+                    // Split pieces always show their part's color (else they'd blend together).
                     let mut c = match chord_of(&chords, n, now_hop) {
-                        Some(ch) if chord_color => theme.notes[ch.root].f32(),
+                        Some(ch) if chord_color && seg.count == 1 => theme.notes[ch.root].f32(),
                         _ => note_color(color_by, n, theme).f32(),
                     };
                     c[3] *= 0.45 + 0.55 * n.strength.clamp(0.0, 1.0);
-                    // A hairline between split slices keeps the parts apart.
-                    let gap = if seg.count > 1 { 0.06 * w } else { 0.0 };
+                    // A clear gap between split pieces keeps the parts apart.
+                    let gap = if seg.count > 1 { (SPLIT_GAP_PX / size[0] as f32).min(0.3 * w) } else { 0.0 };
                     let x1 = x0 + w - gap;
                     let x0 = x0 + if seg.slice > 0 { gap } else { 0.0 };
                     Some(Bar { rect: [-1.0 + 2.0 * x0, y0, -1.0 + 2.0 * x1, y1.max(y0 + 2.0 / size[1] as f32)], color: c })
@@ -519,6 +555,14 @@ impl Piano {
         resp
     }
 }
+
+/// Deep / file mode chords look this far ahead of "now" (seconds; smoothing in both directions).
+const CHORD_AHEAD_DEEP_SECS: f64 = 1.5;
+const CHORD_AHEAD_FILE_SECS: f64 = 4.0;
+/// Average match a chord needs to be shown (below: no chord rather than a guess).
+const CHORD_MIN_SCORE: f32 = 0.75;
+/// Gap between the pieces of a note split by part (pixels).
+const SPLIT_GAP_PX: f32 = 2.0;
 
 /// A piece of a roll note: `[start, end)` in hops, drawn in column `slice` of `count`.
 struct Segment {

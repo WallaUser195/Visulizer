@@ -172,10 +172,22 @@ pub fn progress(ui: &mut Ui, theme: &Theme, name: &str, text: &str, fraction: f3
 pub enum TransportAction {
     Toggle,
     Seek(u64),
+    Speed(f32),
 }
 
+/// Playback speeds offered on the transport bar.
+const SPEEDS: [f32; 7] = [0.5, 0.6, 0.75, 0.9, 1.0, 1.1, 1.25];
+
 /// Play/pause, position, and the whole-song overview (click or drag to seek).
-pub fn transport(ui: &mut Ui, theme: &Theme, track: &FileTrack, pos: u64, playing: bool, grid: Option<&crate::study::Grid>) -> Option<TransportAction> {
+pub fn transport(
+    ui: &mut Ui,
+    theme: &Theme,
+    track: &FileTrack,
+    pos: u64,
+    playing: bool,
+    speed: f32,
+    grid: Option<&crate::study::Grid>,
+) -> Option<TransportAction> {
     let c = &theme.colors;
     let fs = theme.style.font_size;
     let mut action = None;
@@ -200,6 +212,18 @@ pub fn transport(ui: &mut Ui, theme: &Theme, track: &FileTrack, pos: u64, playin
             action = Some(TransportAction::Toggle);
         }
         ui.label(RichText::new(clock(pos as f64 / rate)).monospace().color(c.text.c32()));
+
+        // Speed (pitch stays the same).
+        let label = if (speed - 1.0).abs() < 1e-3 { "Speed 1×".to_string() } else { format!("Speed {speed:.2}×") };
+        ui.menu_button(label, |ui| {
+            for s in SPEEDS {
+                if ui.selectable_label((s - speed).abs() < 1e-3, format!("{s}×")).clicked() {
+                    action = Some(TransportAction::Speed(s));
+                }
+            }
+        })
+        .response
+        .on_hover_text("Play slower or faster without changing pitch");
 
         // Overview: peak per slice; the played part in the accent color.
         let end_w = fs * 3.2;

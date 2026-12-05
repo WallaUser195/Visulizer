@@ -333,6 +333,9 @@ impl VizApp {
     fn open_file(&mut self, ctx: &egui::Context, path: std::path::PathBuf, study: bool) {
         self.set_deep(ctx, false);
         self.screen = if study { Screen::Study } else { Screen::File };
+        if study {
+            self.config.check_panel = true;
+        }
         self.config.recent_files.retain(|p| *p != path);
         self.config.recent_files.insert(0, path.clone());
         self.config.recent_files.truncate(10);
@@ -385,8 +388,12 @@ impl VizApp {
                 ctl.pos.store((secs * crate::filemode::RATE as f64) as u64, std::sync::atomic::Ordering::Release);
             }
             // Study mode, or a song with saved corrections: use the corrected beat grid.
-            self.study = (self.screen == Screen::Study || crate::study::has_project(&track))
-                .then(|| crate::study::StudyState::open(track.clone()));
+            self.study = Some(crate::study::StudyState::open(track.clone()));
+            ctl.speed.store(self.config.play_speed.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            // For testing: VISUALIZER_SPEED=<factor> plays slower / faster.
+            if let Some(sp) = std::env::var("VISUALIZER_SPEED").ok().and_then(|v| v.parse::<f32>().ok()) {
+                ctl.speed.store(sp.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
             self.click_grid = None;
             let play = crate::audio::FilePlay { track, ctl };
             self.analysis.shared.lock().hear = None;
@@ -413,7 +420,7 @@ impl VizApp {
             // Only a key the user chose overrides the live key detection.
             a.music.key_override = st.project.key;
         }
-        let want = self.screen == Screen::Study && st.click;
+        let want = self.config.check_panel && st.click;
         let current = self.click_grid.as_ref().is_some_and(|g| std::sync::Arc::ptr_eq(g, &st.grid));
         if want && !current {
             play.ctl.click.store(Some(std::sync::Arc::new(crate::study::ClickGrid::from(&st.grid))));
@@ -425,25 +432,9 @@ impl VizApp {
         play.ctl.click_gain.store(st.click_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Switch between File and Study for the song that's open.
-    fn toggle_study(&mut self, ctx: &egui::Context) {
-        if self.screen == Screen::Study {
-            self.screen = Screen::File;
-            if self.study.as_ref().is_some_and(|s| !crate::study::has_project(&s.track)) {
-                self.study = None;
-                self.analysis.shared.lock().music.key_override = None;
-            }
-        } else {
-            self.screen = Screen::Study;
-            if self.study.is_none()
-                && let Some(p) = &self.file_play
-            {
-                self.study = Some(crate::study::StudyState::open(p.track.clone()));
-            }
-            if self.presets.names.iter().any(|n| n == STUDY_PRESET) {
-                self.apply_preset(ctx, STUDY_PRESET);
-            }
-        }
+    /// Show or hide the "Check the song" panel.
+    fn toggle_check_panel(&mut self) {
+        self.config.check_panel = !self.config.check_panel;
     }
 
     fn file_hotkeys(&mut self, ctx: &egui::Context) {
@@ -784,14 +775,12 @@ impl VizApp {
     /// File mode's top bar: the song and a button to open another.
     fn file_header(&mut self, ui: &mut egui::Ui) {
         let colors = self.themes.current.colors.clone();
-        let studying = self.screen == Screen::Study;
         if ui
-            .add(egui::Button::selectable(studying, "Study"))
-            .on_hover_text("Study mode: check tempo, bars, key and sections with guidance")
+            .add(egui::Button::selectable(self.config.check_panel, "Check"))
+            .on_hover_text("Show or hide the \"Check the song\" panel: tempo, bars, key, sections")
             .clicked()
         {
-            let ctx = ui.ctx().clone();
-            self.toggle_study(&ctx);
+            self.toggle_check_panel();
         }
         if ui.button("Open…").on_hover_text("Open another audio file (or drop one on the window)").clicked() {
             let ctx = ui.ctx().clone();
@@ -1002,30 +991,41 @@ impl eframe::App for VizApp {
                     .show(ui, |ui| {
                         let (pos, playing) = (play.ctl.pos.load(Ordering::Acquire), play.ctl.playing.load(Ordering::Acquire));
                         let grid = self.study.as_ref().map(|s| s.grid.clone());
-                        action = crate::modes::transport(ui, &self.themes.current, &play.track, pos, playing, grid.as_deref());
+                        let speed = self.config.play_speed;
+                        action = crate::modes::transport(ui, &self.themes.current, &play.track, pos, playing, speed, grid.as_deref());
                     });
                 match action {
                     Some(crate::modes::TransportAction::Toggle) => self.toggle_play(),
                     Some(crate::modes::TransportAction::Seek(f)) => self.audio.seek(f),
+                    Some(crate::modes::TransportAction::Speed(s)) => {
+                        self.config.play_speed = s;
+                        play.ctl.speed.store(s.to_bits(), Ordering::Relaxed);
+                    }
                     None => {}
                 }
-                // Study mode: the guided checks beside the views.
-                if self.screen == Screen::Study
+                // The guided checks beside the views (open by default; Hide / Check toggle it).
+                if self.config.check_panel
                     && let Some(st) = self.study.as_mut()
                 {
                     let now = self.analysis.shared.lock().now_frame();
                     let mut seek = None;
+                    let mut hide = false;
                     egui::Panel::right("study")
                         .resizable(true)
                         .default_size(320.0)
                         .frame(egui::Frame::new().fill(c.panel_alt.c32()).inner_margin(egui::Margin::same(10)))
                         .show(ui, |ui| {
-                            if let Some(crate::study::PanelAction::Seek(f)) = crate::study::panel(ui, &self.themes.current, st, now) {
-                                seek = Some(f);
+                            match crate::study::panel(ui, &self.themes.current, st, now) {
+                                Some(crate::study::PanelAction::Seek(f)) => seek = Some(f),
+                                Some(crate::study::PanelAction::Hide) => hide = true,
+                                None => {}
                             }
                         });
                     if let Some(f) = seek {
                         self.audio.seek(f);
+                    }
+                    if hide {
+                        self.config.check_panel = false;
                     }
                 }
             }

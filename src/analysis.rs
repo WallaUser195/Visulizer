@@ -592,26 +592,28 @@ impl Pipeline {
     }
 
     /// File mode: start over at `fs.start`, with the history just before it rebuilt from the
-    /// file and the analyzers seeded with what's known about the whole song.
+    /// file and the analyzers seeded with what's known about the whole song. The history is
+    /// built aside and swapped in at once, so views jump straight to the new position instead
+    /// of showing it fill up.
     fn start_file(&mut self, shared: &Mutex<AnalysisShared>, fs: FileStart, rate: u32) {
         let track = fs.track;
         let start = fs.start.min(track.len());
         let p0 = ((start as f64 - PREROLL_SECS * rate as f64).max(0.0) as u64) / BLOCK as u64 * BLOCK as u64;
+        let staging = Mutex::new(AnalysisShared::new());
         {
-            let mut s = shared.lock();
-            s.reset_at(rate, p0);
-            if s.deep.file.as_ref().is_none_or(|t| !Arc::ptr_eq(t, &track)) {
-                s.deep.load_file(track.clone());
-                s.lufs_hint = track.seed.lufs;
-                if let Some(lufs) = s.lufs_hint {
-                    let cfg = &s.auto_gain_cfg;
-                    s.auto_gain_db = (cfg.target_lufs - lufs).clamp(-cfg.max_db, cfg.max_db);
-                }
-            }
-            let mut m = crate::music::MusicAnalyzer::new(rate, p0, &mut s.music);
-            m.reset_song(&mut s.music, Some(&track.seed));
+            let mut st = staging.lock();
+            st.reset_at(rate, p0);
+            let s = shared.lock();
+            st.music.notes_enabled = s.music.notes_enabled;
+            st.music.key_override = s.music.key_override;
+            st.music.drum_sensitivity = s.music.drum_sensitivity;
+            st.music.kick_strictness = s.music.kick_strictness;
+            drop(s);
+            let st = &mut *st;
+            let mut m = crate::music::MusicAnalyzer::new(rate, p0, &mut st.music);
+            m.reset_song(&mut st.music, Some(&track.seed));
             self.music = Some(m);
-            self.drums = Some(crate::music::MusicAnalyzer::new_drums_only(rate, p0, &mut s.deep.drums));
+            self.drums = Some(crate::music::MusicAnalyzer::new_drums_only(rate, p0, &mut st.deep.drums));
         }
         if self.loud.is_none() {
             self.loud = LoudnessMeter::new(rate);
@@ -619,8 +621,26 @@ impl Pipeline {
         self.acc = Accum::new();
         self.file = Some(track.clone());
         for chunk in track.audio[p0 as usize..start as usize].chunks(4096) {
-            self.ingest(shared, chunk, false);
+            self.ingest(&staging, chunk, false);
         }
+        let mut st = staging.into_inner();
+        let mut s = shared.lock();
+        if s.deep.file.as_ref().is_none_or(|t| !Arc::ptr_eq(t, &track)) {
+            s.deep.load_file(track.clone());
+            s.lufs_hint = track.seed.lufs;
+            if let Some(lufs) = s.lufs_hint {
+                let cfg = &s.auto_gain_cfg;
+                s.auto_gain_db = (cfg.target_lufs - lufs).clamp(-cfg.max_db, cfg.max_db);
+            }
+        }
+        s.rate = st.rate;
+        s.total = st.total;
+        s.frames = st.frames;
+        s.generation += 1;
+        std::mem::swap(&mut s.ring, &mut st.ring);
+        std::mem::swap(&mut s.raw, &mut st.raw);
+        std::mem::swap(&mut s.music, &mut st.music);
+        std::mem::swap(&mut s.deep.drums, &mut st.deep.drums);
     }
 }
 
