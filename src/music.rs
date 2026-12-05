@@ -164,6 +164,8 @@ pub struct MusicShared {
     pub note_sensitivity: f32,
     /// Run live note and melody detection (set by the app; off when no view uses it).
     pub notes_enabled: bool,
+    /// Study mode: the key the user confirmed (tonic, minor); detection is skipped.
+    pub key_override: Option<(usize, bool)>,
 }
 
 impl MusicShared {
@@ -922,6 +924,10 @@ impl MusicAnalyzer {
 }
 
 fn update_key(s: &mut MusicShared, key_chroma: &[f32; 12]) {
+    if let Some((tonic, minor)) = s.key_override {
+        s.key = Some(Key { tonic, minor, confidence: 1.0, alt: None });
+        return;
+    }
     if key_chroma.iter().sum::<f32>() < 1e-3 {
         return;
     }

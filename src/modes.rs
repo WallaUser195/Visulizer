@@ -15,6 +15,15 @@ pub enum Screen {
     /// Live capture (Deep mode is a toggle within it).
     Live,
     File,
+    /// File playback with the guided checks (Study mode).
+    Study,
+}
+
+impl Screen {
+    /// Playing a file (File or Study).
+    pub fn is_file(self) -> bool {
+        matches!(self, Screen::File | Screen::Study)
+    }
 }
 
 pub enum LaunchAction {
@@ -22,6 +31,8 @@ pub enum LaunchAction {
     Deep,
     /// Open a file (None = ask with the file dialog).
     File(Option<PathBuf>),
+    /// Open a file to study.
+    Study(Option<PathBuf>),
 }
 
 /// The start screen: one card per mode, plus recent files.
@@ -29,7 +40,7 @@ pub fn launcher(ui: &mut Ui, theme: &Theme, recent: &[PathBuf]) -> Option<Launch
     let c = &theme.colors;
     let fs = theme.style.font_size;
     let mut action = None;
-    let cards: [(&str, &str, LaunchAction); 3] = [
+    let cards: [(&str, &str, LaunchAction); 4] = [
         ("Live", "Visualize whatever is playing right now: any app or device. Starts instantly.", LaunchAction::Live),
         (
             "Deep",
@@ -41,10 +52,16 @@ pub fn launcher(ui: &mut Ui, theme: &Theme, recent: &[PathBuf]) -> Option<Launch
             "Open an audio file. Everything is analyzed first at the highest quality, then it plays here.",
             LaunchAction::File(None),
         ),
+        (
+            "Study",
+            "Open a song and check its tempo, bars, key and sections with guidance, for chord charts and simple sheet music.",
+            LaunchAction::Study(None),
+        ),
     ];
-    let card_w = 250.0f32.min((ui.available_width() - 64.0) / 3.0).max(150.0);
+    let n_cards = cards.len() as f32;
+    let card_w = 240.0f32.min((ui.available_width() - 64.0) / n_cards).max(140.0);
     let card_h = 150.0;
-    let total_w = card_w * 3.0 + 2.0 * 16.0;
+    let total_w = card_w * n_cards + (n_cards - 1.0) * 16.0;
     let top = ui.max_rect().top() + (ui.available_height() * 0.22).max(24.0);
     let left = ui.max_rect().center().x - total_w / 2.0;
     let painter = ui.painter().clone();
@@ -83,10 +100,15 @@ pub fn launcher(ui: &mut Ui, theme: &Theme, recent: &[PathBuf]) -> Option<Launch
         for p in recent.iter().take(8) {
             let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
             let exists = p.exists();
-            let r = child.add_enabled(exists, egui::Button::new(name).frame(false)).on_hover_text(p.display().to_string());
-            if r.clicked() {
-                action = Some(LaunchAction::File(Some(p.clone())));
-            }
+            child.horizontal(|ui| {
+                if ui.add_enabled(exists, egui::Button::new("Study").small()).on_hover_text("Open in Study mode").clicked() {
+                    action = Some(LaunchAction::Study(Some(p.clone())));
+                }
+                let r = ui.add_enabled(exists, egui::Button::new(name).frame(false)).on_hover_text(p.display().to_string());
+                if r.clicked() {
+                    action = Some(LaunchAction::File(Some(p.clone())));
+                }
+            });
         }
     }
     painter.text(
@@ -153,7 +175,7 @@ pub enum TransportAction {
 }
 
 /// Play/pause, position, and the whole-song overview (click or drag to seek).
-pub fn transport(ui: &mut Ui, theme: &Theme, track: &FileTrack, pos: u64, playing: bool) -> Option<TransportAction> {
+pub fn transport(ui: &mut Ui, theme: &Theme, track: &FileTrack, pos: u64, playing: bool, grid: Option<&crate::study::Grid>) -> Option<TransportAction> {
     let c = &theme.colors;
     let fs = theme.style.font_size;
     let mut action = None;
@@ -186,6 +208,19 @@ pub fn transport(ui: &mut Ui, theme: &Theme, track: &FileTrack, pos: u64, playin
         let painter = ui.painter_at(bar);
         painter.rect_filled(bar, theme.style.corner_radius * 0.5, theme.meter.track.c32());
         let len = track.len().max(1) as f32;
+        // Study mode: sections as alternating bands with their names.
+        if let Some(g) = grid {
+            for (i, s) in g.sections.iter().enumerate() {
+                let end = g.sections.get(i + 1).map_or(track.len(), |n| n.start);
+                let x0 = bar.left() + bar.width() * s.start as f32 / len;
+                let x1 = bar.left() + bar.width() * end as f32 / len;
+                if i % 2 == 1 {
+                    painter.rect_filled(Rect::from_x_y_ranges(x0..=x1, bar.y_range()), 0.0, c.grid.c32().gamma_multiply(0.5));
+                }
+                painter.vline(x0, bar.y_range(), Stroke::new(1.0, c.grid.c32()));
+                painter.text(pos2(x0 + 3.0, bar.top() + 1.0), Align2::LEFT_TOP, &s.name, FontId::proportional(fs * 0.65), c.text_dim.c32());
+            }
+        }
         let played_x = bar.left() + bar.width() * pos as f32 / len;
         let n = track.overview.len().max(1);
         let peak = track.overview.iter().copied().fold(1e-3, f32::max);

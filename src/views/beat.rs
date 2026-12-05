@@ -96,7 +96,8 @@ impl Beat {
                     .or_else(|| a.deep.beats.iter().rev().find(|b| b.0 <= now_frame))
                     .map(|b| b.0 as f64);
                 if let Some(anchor) = anchor {
-                    let f = self.factor(dt.bpm());
+                    // Study mode: the user set the tempo; show it as is.
+                    let f = if a.deep.grid.is_some() { 1.0 } else { self.factor(dt.bpm()) };
                     let p = dt.period / f;
                     let per_bar = ((dt.beats_per_bar.max(1) as f64 * f).round() as u64).clamp(1, 16);
                     let window = (self.graph_secs * crate::audio::DEEP_RATE as f32) as f64;

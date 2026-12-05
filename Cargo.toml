@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+arc-swap = "1.9.5"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"

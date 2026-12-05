@@ -22,6 +22,8 @@ use crate::trackcache::TrackStats;
 pub const RATE: u32 = 48_000;
 /// Bump when the processing changes, so cached results are redone.
 const PIPELINE_VERSION: u32 = 1;
+/// Results analysis.json must have; missing ones are computed by the worker (only those).
+const REQUIRED: [&str; 7] = ["names", "vocals", "bass", "notes", "beats", "downbeats", "sections"];
 /// Points in the whole-song overview shown in the transport bar.
 const OVERVIEW_POINTS: usize = 2000;
 /// Formats offered in the file dialog (ffmpeg decodes many more).
@@ -45,6 +47,8 @@ pub struct FileTrack {
     pub notes: Vec<DeepNote>,
     /// (frame, is downbeat)
     pub beats: Vec<(u64, bool)>,
+    /// Detected sections: (start frame, label A/B/C…; repeated material shares a label).
+    pub sections: Vec<(u64, String)>,
     /// What the live analyzers learned from the whole song (key, tempo, loudness): seeds them
     /// after every seek.
     pub seed: TrackStats,
@@ -157,8 +161,8 @@ fn open(
     let dir = cache_dir(path, model)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let _ = std::fs::write(dir.join("source.txt"), path.display().to_string());
-    if !dir.join("analysis.json").exists() {
-        // Weights: decoding ~3 %, models the rest, loading at the end.
+    // Weights: decoding ~3 %, models the rest, loading at the end.
+    if !dir.join("audio.f32").exists() {
         progress("Decoding", 0.0);
         let status = Command::new("ffmpeg")
             .args(["-v", "error", "-nostdin", "-y", "-i"])
@@ -170,6 +174,8 @@ fn open(
         if !status.success() {
             bail!("ffmpeg couldn't decode this file");
         }
+    }
+    if !complete(&dir) {
         run_models(&dir, model, progress, cancel, child)?;
     }
     if cancel.load(Ordering::Relaxed) {
@@ -177,6 +183,13 @@ fn open(
     }
     progress("Loading", 0.97);
     load(path, &dir)
+}
+
+/// Whether analysis.json has every result (older caches lack newer stages).
+fn complete(dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(dir.join("analysis.json")) else { return false };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    REQUIRED.iter().all(|k| v.get(k).is_some()) && dir.join("stems.i16").exists()
 }
 
 fn run_models(dir: &Path, model: &str, progress: &dyn Fn(&str, f32), cancel: &AtomicBool, child: &Mutex<Option<Child>>) -> Result<()> {
@@ -259,6 +272,13 @@ struct Results {
     notes: Vec<Vec<f64>>,
     beats: Vec<u64>,
     downbeats: Vec<u64>,
+    sections: Vec<SectionJson>,
+}
+
+#[derive(Deserialize)]
+struct SectionJson {
+    start: u64,
+    label: String,
 }
 
 fn read_f32(path: &Path) -> Result<Vec<f32>> {
@@ -299,6 +319,7 @@ fn load(path: &Path, dir: &Path) -> Result<FileTrack> {
         bass: line(&res.bass),
         notes,
         beats,
+        sections: res.sections.iter().map(|s| (s.start, s.label.clone())).collect(),
         seed: TrackStats::default(),
         overview: Vec::new(),
     };

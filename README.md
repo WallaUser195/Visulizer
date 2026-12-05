@@ -20,7 +20,16 @@ The app opens on a start screen; **Modes** (top bar, left) comes back to it.
   space), so a file opens instantly the second time. Uses the stem model from Settings → Deep
   mode and switches to the same preset as Deep mode.
 
-| File mode | Action |
+- **Study**: open a song (or press **Study** in file mode's top bar) and check its analysis step
+  by step while it plays, with a click on the beats (higher click = beat 1): **tempo** (as
+  detected / double / half), **bars** (beats per bar, move beat 1 earlier or later), **key**
+  (pick one, or its relative major/minor), **sections** (detected repeats are labelled A, B, C…;
+  rename, join, or split at the current bar; click a time to jump there) and which **parts** to
+  write out. Mark each step **Looks right**. Corrections are saved per song in
+  `~/.local/share/visualizer/projects/` and also apply when the song is opened in File mode.
+  Sections show on the song overview. (Chord charts and simple sheet music come next.)
+
+| File / Study | Action |
 |---|---|
 | **Space** / play button | Play / pause (at the end: play from the start) |
 | **← / →** | Back / forward 5 s |

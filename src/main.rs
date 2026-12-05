@@ -11,6 +11,7 @@ mod modes;
 mod music;
 mod nowplaying;
 mod presets;
+mod study;
 mod theme;
 mod trackcache;
 mod views;

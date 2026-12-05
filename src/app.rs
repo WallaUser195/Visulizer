@@ -43,6 +43,12 @@ pub struct VizApp {
     file_picker: Option<crossbeam_channel::Receiver<Option<std::path::PathBuf>>>,
     /// File mode switched presets; the one to go back to.
     file_prev_preset: Option<Option<String>>,
+    /// The file dialog was opened for Study mode.
+    picking_for_study: bool,
+    /// Study mode (or a file with saved corrections): corrections and beat grid.
+    study: Option<crate::study::StudyState>,
+    /// The grid the player's click track was built from.
+    click_grid: Option<std::sync::Arc<crate::study::Grid>>,
 }
 
 /// Which MPRIS player to follow for a source: the app itself, or Spotify otherwise.
@@ -64,6 +70,9 @@ fn default_layout() -> Layout {
         floating: vec![],
     }
 }
+
+/// Preset Study mode switches to.
+const STUDY_PRESET: &str = "Study";
 
 fn default_presets() -> Vec<(&'static str, Preset)> {
     let mut minimal = waveform::Waveform::default();
@@ -151,6 +160,13 @@ fn default_presets() -> Vec<(&'static str, Preset)> {
         ),
         leaf(5, View::Piano(Default::default())),
     );
+    // Study: tempo and key up top, the piano roll below (chord chart and lead sheet come later).
+    let study = split(
+        Axis::Column,
+        0.35,
+        split(Axis::Row, 0.5, leaf(1, View::Beat(Default::default())), leaf(2, View::Chroma(Default::default()))),
+        leaf(3, View::Piano(Default::default())),
+    );
     vec![
         ("Main", Preset { layout: default_layout(), theme: None }),
         ("Minimal", Preset { layout: Layout::single(View::Waveform(minimal)), theme: None }),
@@ -158,6 +174,7 @@ fn default_presets() -> Vec<(&'static str, Preset)> {
         ("Debug", Preset { layout: Layout { root: Some(*debug), floating: vec![] }, theme: None }),
         ("Musical", Preset { layout: Layout { root: Some(*musical), floating: vec![] }, theme: None }),
         ("Deep", Preset { layout: Layout { root: Some(*deep), floating: vec![] }, theme: None }),
+        (STUDY_PRESET, Preset { layout: Layout { root: Some(*study), floating: vec![] }, theme: None }),
     ]
 }
 
@@ -242,12 +259,16 @@ impl VizApp {
             file_play: None,
             file_picker: None,
             file_prev_preset: None,
+            picking_for_study: false,
+            study: None,
+            click_grid: None,
         };
         app.update_modified();
         // For testing without clicking: VISUALIZER_FILE opens a file, VISUALIZER_MODE=live skips
         // the start screen.
         if let Some(path) = std::env::var_os("VISUALIZER_FILE") {
-            app.open_file(&cc.egui_ctx, path.into());
+            let study = std::env::var("VISUALIZER_MODE").as_deref() == Ok("study");
+            app.open_file(&cc.egui_ctx, path.into(), study);
         } else if std::env::var("VISUALIZER_MODE").as_deref() == Ok("live") {
             app.screen = Screen::Live;
         }
@@ -286,8 +307,10 @@ impl VizApp {
                 }
                 self.set_deep(ctx, true);
             }
-            LaunchAction::File(Some(path)) => self.open_file(ctx, path),
-            LaunchAction::File(None) => self.ask_for_file(ctx),
+            LaunchAction::File(Some(path)) => self.open_file(ctx, path, false),
+            LaunchAction::File(None) => self.ask_for_file(ctx, false),
+            LaunchAction::Study(Some(path)) => self.open_file(ctx, path, true),
+            LaunchAction::Study(None) => self.ask_for_file(ctx, true),
         }
     }
 
@@ -297,18 +320,19 @@ impl VizApp {
         self.screen = Screen::Launcher;
     }
 
-    fn ask_for_file(&mut self, ctx: &egui::Context) {
+    fn ask_for_file(&mut self, ctx: &egui::Context, study: bool) {
         if self.file_picker.is_some() {
             return;
         }
+        self.picking_for_study = study;
         let start = self.config.recent_files.first().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         let c = ctx.clone();
         self.file_picker = Some(crate::filemode::pick_file(start, move || c.request_repaint()));
     }
 
-    fn open_file(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+    fn open_file(&mut self, ctx: &egui::Context, path: std::path::PathBuf, study: bool) {
         self.set_deep(ctx, false);
-        self.screen = Screen::File;
+        self.screen = if study { Screen::Study } else { Screen::File };
         self.config.recent_files.retain(|p| *p != path);
         self.config.recent_files.insert(0, path.clone());
         self.config.recent_files.truncate(10);
@@ -320,6 +344,9 @@ impl VizApp {
     /// Stop playing / analyzing a file and go back to capturing.
     fn leave_file(&mut self, ctx: &egui::Context) {
         self.file_job = None;
+        self.study = None;
+        self.click_grid = None;
+        self.analysis.shared.lock().music.key_override = None;
         if self.file_play.take().is_some() {
             self.audio.set_file(None);
             self.analysis.shared.lock().hear = None;
@@ -338,12 +365,12 @@ impl VizApp {
         {
             self.file_picker = None;
             if let Some(path) = answer {
-                self.open_file(ctx, path);
+                self.open_file(ctx, path, self.picking_for_study);
             }
         }
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if let Some(path) = dropped.into_iter().next() {
-            self.open_file(ctx, path);
+            self.open_file(ctx, path, self.screen == Screen::Study);
         }
         let done = match self.file_job.as_ref().map(|j| j.state.lock().clone()) {
             Some(crate::filemode::JobState::Done(track)) => Some(track),
@@ -357,15 +384,64 @@ impl VizApp {
             if let Some(secs) = std::env::var("VISUALIZER_SEEK").ok().and_then(|v| v.parse::<f64>().ok()) {
                 ctl.pos.store((secs * crate::filemode::RATE as f64) as u64, std::sync::atomic::Ordering::Release);
             }
+            // Study mode, or a song with saved corrections: use the corrected beat grid.
+            self.study = (self.screen == Screen::Study || crate::study::has_project(&track))
+                .then(|| crate::study::StudyState::open(track.clone()));
+            self.click_grid = None;
             let play = crate::audio::FilePlay { track, ctl };
             self.analysis.shared.lock().hear = None;
             self.audio.set_file(Some(play.clone()));
             self.file_play = Some(play);
-            // Same layout as Deep mode (Settings → Deep mode → On Deep).
-            let target = self.config.deep_preset.clone();
+            // Study mode has its own preset; File mode uses Deep mode's (Settings → On Deep).
+            let target = if self.screen == Screen::Study { STUDY_PRESET.to_string() } else { self.config.deep_preset.clone() };
             if self.file_prev_preset.is_none() && !target.is_empty() && self.presets.names.iter().any(|n| *n == target) {
                 self.file_prev_preset = Some(self.config.preset.clone());
                 self.apply_preset(ctx, &target);
+            }
+        }
+    }
+
+    /// Keep the analysis, the key and the click track in step with the study grid.
+    fn sync_study(&mut self) {
+        let (Some(st), Some(play)) = (&self.study, &self.file_play) else { return };
+        {
+            let mut a = self.analysis.shared.lock();
+            let loaded = a.deep.file.as_ref().is_some_and(|t| std::sync::Arc::ptr_eq(t, &st.track));
+            if loaded && !a.deep.grid.as_ref().is_some_and(|g| std::sync::Arc::ptr_eq(g, &st.grid)) {
+                a.deep.apply_grid(st.grid.clone());
+            }
+            // Only a key the user chose overrides the live key detection.
+            a.music.key_override = st.project.key;
+        }
+        let want = self.screen == Screen::Study && st.click;
+        let current = self.click_grid.as_ref().is_some_and(|g| std::sync::Arc::ptr_eq(g, &st.grid));
+        if want && !current {
+            play.ctl.click.store(Some(std::sync::Arc::new(crate::study::ClickGrid::from(&st.grid))));
+            self.click_grid = Some(st.grid.clone());
+        } else if !want && self.click_grid.is_some() {
+            play.ctl.click.store(None);
+            self.click_grid = None;
+        }
+        play.ctl.click_gain.store(st.click_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Switch between File and Study for the song that's open.
+    fn toggle_study(&mut self, ctx: &egui::Context) {
+        if self.screen == Screen::Study {
+            self.screen = Screen::File;
+            if self.study.as_ref().is_some_and(|s| !crate::study::has_project(&s.track)) {
+                self.study = None;
+                self.analysis.shared.lock().music.key_override = None;
+            }
+        } else {
+            self.screen = Screen::Study;
+            if self.study.is_none()
+                && let Some(p) = &self.file_play
+            {
+                self.study = Some(crate::study::StudyState::open(p.track.clone()));
+            }
+            if self.presets.names.iter().any(|n| n == STUDY_PRESET) {
+                self.apply_preset(ctx, STUDY_PRESET);
             }
         }
     }
@@ -672,7 +748,7 @@ impl VizApp {
                 return;
             }
             ui.separator();
-            if self.screen == Screen::File {
+            if self.screen.is_file() {
                 self.file_header(ui);
             } else {
                 self.source_picker(ui);
@@ -708,9 +784,18 @@ impl VizApp {
     /// File mode's top bar: the song and a button to open another.
     fn file_header(&mut self, ui: &mut egui::Ui) {
         let colors = self.themes.current.colors.clone();
+        let studying = self.screen == Screen::Study;
+        if ui
+            .add(egui::Button::selectable(studying, "Study"))
+            .on_hover_text("Study mode: check tempo, bars, key and sections with guidance")
+            .clicked()
+        {
+            let ctx = ui.ctx().clone();
+            self.toggle_study(&ctx);
+        }
         if ui.button("Open…").on_hover_text("Open another audio file (or drop one on the window)").clicked() {
             let ctx = ui.ctx().clone();
-            self.ask_for_file(&ctx);
+            self.ask_for_file(&ctx, self.screen == Screen::Study);
         }
         let (title, full) = match (&self.file_play, &self.file_job) {
             (_, Some(job)) => {
@@ -873,7 +958,8 @@ impl eframe::App for VizApp {
         let r = bar.response.rect;
         ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, c.grid.c32()));
 
-        if self.screen == Screen::File {
+        self.sync_study();
+        if self.screen.is_file() {
             // Analyzing (or failed): a progress card instead of the views.
             let job = self.file_job.as_ref().map(|j| (j.path.clone(), j.state.lock().clone()));
             let no_file = job.is_none() && self.file_play.is_none();
@@ -902,7 +988,7 @@ impl eframe::App for VizApp {
                             self.go_to_launcher(&ctx);
                         }
                     }
-                    Some(ProgressAction::OpenOther) => self.ask_for_file(&ctx),
+                    Some(ProgressAction::OpenOther) => self.ask_for_file(&ctx, self.screen == Screen::Study),
                     None => {}
                 }
                 self.periodic_save(&ctx);
@@ -915,12 +1001,32 @@ impl eframe::App for VizApp {
                     .frame(egui::Frame::new().fill(c.panel_alt.c32()).inner_margin(egui::Margin::symmetric(8, 4)))
                     .show(ui, |ui| {
                         let (pos, playing) = (play.ctl.pos.load(Ordering::Acquire), play.ctl.playing.load(Ordering::Acquire));
-                        action = crate::modes::transport(ui, &self.themes.current, &play.track, pos, playing);
+                        let grid = self.study.as_ref().map(|s| s.grid.clone());
+                        action = crate::modes::transport(ui, &self.themes.current, &play.track, pos, playing, grid.as_deref());
                     });
                 match action {
                     Some(crate::modes::TransportAction::Toggle) => self.toggle_play(),
                     Some(crate::modes::TransportAction::Seek(f)) => self.audio.seek(f),
                     None => {}
+                }
+                // Study mode: the guided checks beside the views.
+                if self.screen == Screen::Study
+                    && let Some(st) = self.study.as_mut()
+                {
+                    let now = self.analysis.shared.lock().now_frame();
+                    let mut seek = None;
+                    egui::Panel::right("study")
+                        .resizable(true)
+                        .default_size(320.0)
+                        .frame(egui::Frame::new().fill(c.panel_alt.c32()).inner_margin(egui::Margin::same(10)))
+                        .show(ui, |ui| {
+                            if let Some(crate::study::PanelAction::Seek(f)) = crate::study::panel(ui, &self.themes.current, st, now) {
+                                seek = Some(f);
+                            }
+                        });
+                    if let Some(f) = seek {
+                        self.audio.seek(f);
+                    }
                 }
             }
         }

@@ -16,6 +16,10 @@ use crate::filemode::FileTrack;
 
 pub const NODE_NAME: &str = "visualizer_file";
 const RING_SAMPLES: usize = 1 << 17;
+/// Click track: length (frames), decay time constant (s), pitch of beat 1 and other beats (Hz).
+const CLICK_LEN: u64 = 1440;
+const CLICK_DECAY: f32 = 0.008;
+const CLICK_HZ: [f32; 2] = [1000.0, 1600.0];
 
 /// Shared between the UI and the playback callback (atomics only: the callback never locks).
 pub struct PlayerCtl {
@@ -24,12 +28,41 @@ pub struct PlayerCtl {
     pub pos: AtomicU64,
     /// Stem to hear instead of the mix (`usize::MAX` = the mix).
     pub monitor: AtomicUsize,
+    /// Study mode: click on these beats (None = no click). Swapped without locking.
+    pub click: arc_swap::ArcSwapOption<crate::study::ClickGrid>,
+    /// Click volume (f32 bits).
+    pub click_gain: AtomicU32,
 }
 
 impl Default for PlayerCtl {
     fn default() -> Self {
-        PlayerCtl { playing: AtomicBool::new(false), pos: AtomicU64::new(0), monitor: AtomicUsize::new(usize::MAX) }
+        PlayerCtl {
+            playing: AtomicBool::new(false),
+            pos: AtomicU64::new(0),
+            monitor: AtomicUsize::new(usize::MAX),
+            click: Default::default(),
+            click_gain: AtomicU32::new(0),
+        }
     }
+}
+
+/// The click track's sample at frame `f` (sum of clicks that started within CLICK_LEN).
+#[inline]
+fn click_at(g: &crate::study::ClickGrid, first: usize, f: u64) -> f32 {
+    let mut v = 0.0;
+    for i in first..g.beats.len() {
+        let b = g.beats[i];
+        if b > f {
+            break;
+        }
+        let d = f - b;
+        if d < CLICK_LEN {
+            let t = d as f32 / super::deep::RATE as f32;
+            let hz = CLICK_HZ[g.downbeat[i] as usize];
+            v += (std::f32::consts::TAU * hz * t).sin() * (-t / CLICK_DECAY).exp();
+        }
+    }
+    v
 }
 
 /// What to play.
@@ -101,9 +134,12 @@ pub fn start(core: &pw::core::CoreRc, play: FilePlay, analysis_tx: &crossbeam_ch
                     let len = track.len();
                     let have = (len.saturating_sub(pos) as usize).min(n);
                     let monitor = ctl.monitor.load(Ordering::Relaxed);
+                    let click = ctl.click.load();
+                    let gain = f32::from_bits(ctl.click_gain.load(Ordering::Relaxed));
+                    let first = click.as_ref().map_or(0, |g| g.beats.partition_point(|&b| b + CLICK_LEN <= pos));
                     for i in 0..n {
                         let f = pos + i as u64;
-                        let out = if i >= have {
+                        let mut out = if i >= have {
                             [0.0; 2]
                         } else if monitor != usize::MAX {
                             let v = track.stem(monitor, f);
@@ -111,6 +147,12 @@ pub fn start(core: &pw::core::CoreRc, play: FilePlay, analysis_tx: &crossbeam_ch
                         } else {
                             track.audio[f as usize]
                         };
+                        if let Some(g) = click.as_ref()
+                            && gain > 0.0
+                        {
+                            let c = gain * click_at(g, first, f);
+                            out = [out[0] + c, out[1] + c];
+                        }
                         write(i, out);
                     }
                     // The analysis gets the mix (also while hearing a stem), like Deep mode.

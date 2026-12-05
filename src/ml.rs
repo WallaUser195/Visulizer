@@ -182,6 +182,8 @@ pub struct DeepShared {
     pub drums: MusicShared,
     /// File mode: results for the whole file (analysis frames = file frames).
     pub file: Option<Arc<crate::filemode::FileTrack>>,
+    /// Study mode: beats and bars after the user's corrections (beats and tempo follow it).
+    pub grid: Option<Arc<crate::study::Grid>>,
 }
 
 impl DeepShared {
@@ -208,6 +210,19 @@ impl DeepShared {
             file: Some(track),
             ..Default::default()
         };
+    }
+
+    /// Study mode: use the corrected beat grid for beats, bars and tempo.
+    pub fn apply_grid(&mut self, grid: Arc<crate::study::Grid>) {
+        self.beats = grid.beats.iter().enumerate().map(|(i, &b)| (b, grid.is_downbeat(i))).collect();
+        let bpm = grid.bpm();
+        self.tempo = DeepTempo {
+            period: if bpm > 0.0 { 60.0 * crate::audio::DEEP_RATE as f64 / bpm as f64 } else { 0.0 },
+            beats_per_bar: grid.beats_per_bar,
+            locked: bpm > 0.0,
+            ..Default::default()
+        };
+        self.grid = Some(grid);
     }
 
     /// Append one stem's audio for frames `[from, to)` to `out` as stereo (zeros where missing).

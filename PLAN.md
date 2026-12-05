@@ -205,3 +205,48 @@ Notes from Phase 2:
 ### Phase 4 — Listening mode
 - [ ] Widget/overlay mode (transparent, borderless, always on top)
 - [ ] Beat-synced theme effects, preset switching, chord display
+
+### Phase 5 — Study mode: guided analysis and simple notation (planned)
+A fourth mode on the start screen. Builds on file mode's whole-song analysis: the user guides
+the analysis (or is told the song won't work), then sees the song as music: chord charts and
+simple notation for vocals, piano and other well-defined parts. Live, Deep and File stay as
+they are (processing improvements come later). Importing files stays.
+
+Decisions (user, 2026-12-05):
+- Notation starts simple: pitch blocks on a staff-like grid (not engraved noteheads). Real
+  notation comes with export: an Export button that processes the song to MusicXML / MIDI.
+- Lyrics: no Whisper. Use a Spicy Lyrics API key (user's developer account). Spicy Lyrics is
+  timed to Spotify's version of a song; other versions (YouTube, downloads) can differ, so
+  lyrics must be checked against the audio (see 5d) and are most reliable on recorded
+  Spotify songs (5e).
+- Research agent: skipped for now. When tested, try Google AI Studio's free tier first to see
+  whether it helps at all; use Anthropic only if something more capable is needed.
+- Record Spotify songs in Deep mode for study: yes (then Spicy Lyrics is always in sync).
+- Far future: Spicy Lyrics as a module in Live and Deep mode.
+
+Steps:
+- [x] 5a Song project + beat grid (v0.14): corrections per song in ~/.local/share/visualizer/
+      projects/ (user data, not cache); beat grid from Beat This! + corrections (tempo
+      as detected/double/half, beats per bar, beat 1 shift), key (live detection overridden
+      only by a chosen key), sections (librosa Laplacian segmentation on beat-synchronous CQT +
+      MFCC, snapped to bars, labelled A/B/C…; rename/join/split), parts; Study side panel with
+      "Looks right" per step; click track (lock-free swap into the player); sections on the
+      transport overview; Study preset. Worker file analysis is now incremental (missing
+      stages only). All-In-One skipped: natten has no wheel for our torch.
+      Later: tap tempo; tempo changes within a song; sections from chords once 5c exists.
+- [ ] 5b "Will it work" report: beat steadiness, pitch clarity, tonality, separation quality →
+      plain verdict per part (e.g. "chords good, vocal melody unclear").
+- [ ] 5c Chord chart view: bars in rows, one chord per bar/half bar, section labels, current
+      bar highlighted. Better chords: trained chord model (e.g. BTC) checked against the bass
+      stem; key per section.
+- [ ] 5d Lead sheet view (simple notation): vocal melody quantized to the beat grid (settings:
+      shortest note, ornament simplification, swing) as blocks on a staff-like grid, chord
+      symbols above, lyrics below (Spicy Lyrics, offset/version check by matching lyric
+      timing against the vocal stem's activity; warn when they don't fit).
+- [ ] 5e Record in Deep mode: save the routed Spotify audio per track (Spotify track id from
+      MPRIS) when a song is heard start to finish without seeking; open it in Study.
+- [ ] 5f Piano / instrument sheets: dedicated piano transcription model on the piano stem;
+      two-staff layout; bass and guitar later. Cleaner vocal stem (htdemucs_ft for vocals).
+- [ ] 5g Export: MusicXML / MIDI (proper notation in MuseScore).
+- [ ] 5h Research agent (later): song facts (key, tempo, chords, structure) as hints shown
+      next to the analysis; Google AI Studio free tier first.
