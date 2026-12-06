@@ -240,6 +240,9 @@ Steps:
       split notes keep part colors with a pixel gap; playback speed 0.5–1.25× with
       pitch-preserving WSOLA in the player (click keeps its pitch); seeks build the new
       history aside and swap it in at once (no visible fill-up)
+- [x] v0.16: tree start screen (Live → Basic / Advanced; Pre-process → viewing / exporting;
+      Tools row); falling notes in File / Study; beat and bar lines on the piano roll (bar
+      numbers from the study grid); bar/beat readout in the Beat view
 - [ ] 5b "Will it work" report: beat steadiness, pitch clarity, tonality, separation quality →
       plain verdict per part (e.g. "chords good, vocal melody unclear").
 - [ ] 5c Chord chart view: bars in rows, one chord per bar/half bar, section labels, current

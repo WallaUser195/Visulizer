@@ -213,6 +213,15 @@ pub fn set_deep_on(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("deep_on"), on));
 }
 
+/// Whether a file is playing (File / Study mode; set by the app each frame).
+pub fn file_on(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(egui::Id::NULL.with("file_on"))).unwrap_or(false)
+}
+
+pub fn set_file_on(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("file_on"), on));
+}
+
 /// Mouse-wheel notches over `resp` this frame (fractional trackpad scrolling is accumulated).
 /// Returns (whole steps, shift held). Consumes the scroll so containers don't also scroll.
 pub fn wheel_steps(ui: &Ui, resp: &Response) -> (f32, bool) {

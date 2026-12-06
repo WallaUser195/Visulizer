@@ -1035,6 +1035,7 @@ impl eframe::App for VizApp {
             // File mode has every model result too, so Deep-only views work there.
             let deep_on = self.deep.is_some() || self.file_play.is_some();
             crate::views::set_deep_on(ui.ctx(), deep_on);
+            crate::views::set_file_on(ui.ctx(), self.file_play.is_some());
             let auto_gain_db = {
                 let mut a = self.analysis.shared.lock();
                 a.auto_gain_cfg = self.config.auto_gain.clone();

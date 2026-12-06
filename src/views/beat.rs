@@ -68,7 +68,7 @@ impl Beat {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
         let theme = cx.theme;
         let c = &theme.colors;
-        let (tempo, beats, onset, now, hop_rate, hops, deep_bar) = {
+        let (tempo, beats, onset, now, hop_rate, hops, deep_bar, position) = {
             let a = cx.analysis.lock();
             let m = &a.music;
             let n = (self.graph_secs * m.hop_rate) as usize;
@@ -134,7 +134,9 @@ impl Beat {
                     tempo.count = idx0 + k_now as u64 + 1;
                 }
             }
-            (tempo, heard, onset, now, m.hop_rate.max(1.0), now.floor() as u64 + 1, bar_len)
+            // File / Study: bar and beat from the song's beat grid.
+            let position = a.deep.grid.as_ref().and_then(|g| g.position(now_frame));
+            (tempo, heard, onset, now, m.hop_rate.max(1.0), now.floor() as u64 + 1, bar_len, position)
         };
         let painter = ui.painter_at(rect);
         let area = Rect::from_min_max(pos2(rect.left(), rect.top() + GRIP_CLEARANCE), rect.max).shrink(6.0);
@@ -175,6 +177,16 @@ impl Beat {
             FontId::proportional(fs * 0.75),
             c.text_dim.c32(),
         );
+        if let Some((bar, beat)) = position {
+            painter.text(area.right_top(), Align2::RIGHT_TOP, format!("Bar {bar}"), FontId::proportional(fs * 1.4), c.text.c32());
+            painter.text(
+                area.right_top() + vec2(0.0, fs * 1.6),
+                Align2::RIGHT_TOP,
+                format!("beat {beat}"),
+                FontId::proportional(fs * 0.9),
+                c.text_dim.c32(),
+            );
+        }
 
         // Pulse: bright on the beat, fading over pulse_ms. Downbeat (beat 1) in the accent color.
         let last = beats.last().copied();

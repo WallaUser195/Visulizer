@@ -35,84 +35,127 @@ pub enum LaunchAction {
     Study(Option<PathBuf>),
 }
 
-/// The start screen: one card per mode, plus recent files.
+/// The start screen: a tree of modes (Live → Basic / Advanced, Pre-process → for viewing / for
+/// exporting), a row of tools, and recent files.
 pub fn launcher(ui: &mut Ui, theme: &Theme, recent: &[PathBuf]) -> Option<LaunchAction> {
     let c = &theme.colors;
     let fs = theme.style.font_size;
     let mut action = None;
-    let cards: [(&str, &str, LaunchAction); 4] = [
-        ("Live", "Visualize whatever is playing right now: any app or device. Starts instantly.", LaunchAction::Live),
-        (
-            "Deep",
-            "Spotify, delayed a few seconds so trained models can look ahead: stems, notes, pitch, chords, beats.",
-            LaunchAction::Deep,
-        ),
-        (
-            "File",
-            "Open an audio file. Everything is analyzed first at the highest quality, then it plays here.",
-            LaunchAction::File(None),
-        ),
-        (
-            "Study",
-            "Open a song and check its tempo, bars, key and sections with guidance, for chord charts and simple sheet music.",
-            LaunchAction::Study(None),
-        ),
+    struct Group {
+        title: &'static str,
+        text: &'static str,
+        options: [(&'static str, &'static str, fn() -> LaunchAction); 2],
+    }
+    let groups = [
+        Group {
+            title: "Live",
+            text: "Whatever is playing right now.",
+            options: [
+                ("Basic", "Any app or device, instantly: spectrum, meters, tempo, key and more.", || LaunchAction::Live),
+                (
+                    "Advanced",
+                    "Spotify, a few seconds behind so trained models can look ahead: stems, notes, pitch, chords, drums.",
+                    || LaunchAction::Deep,
+                ),
+            ],
+        },
+        Group {
+            title: "Pre-process",
+            text: "Open an audio file; everything is analyzed first, at the highest quality.",
+            options: [
+                ("Optimize for viewing", "Watch and listen with every view, the full song known ahead.", || LaunchAction::File(None)),
+                (
+                    "Optimize for exporting",
+                    "Check tempo, bars, key and sections step by step, toward chord charts and sheet music.",
+                    || LaunchAction::Study(None),
+                ),
+            ],
+        },
     ];
-    let n_cards = cards.len() as f32;
-    let card_w = 240.0f32.min((ui.available_width() - 64.0) / n_cards).max(140.0);
-    let card_h = 150.0;
-    let total_w = card_w * n_cards + (n_cards - 1.0) * 16.0;
-    let top = ui.max_rect().top() + (ui.available_height() * 0.22).max(24.0);
-    let left = ui.max_rect().center().x - total_w / 2.0;
+    let full = ui.max_rect();
+    let gap = 28.0;
+    let total_w = (full.width() - 64.0).min(1040.0).max(420.0);
+    let group_w = (total_w - gap) / 2.0;
+    let child_w = (group_w - 12.0) / 2.0;
+    let (head_h, child_h) = (fs * 4.2, fs * 6.5);
+    let left = full.center().x - total_w / 2.0;
+    let top = full.top() + (full.height() * 0.16).max(fs * 5.0);
     let painter = ui.painter().clone();
-    painter.text(pos2(ui.max_rect().center().x, top - fs * 3.2), Align2::CENTER_CENTER, "Visualizer", FontId::proportional(fs * 2.2), c.text.c32());
+    painter.text(pos2(full.center().x, top - fs * 3.4), Align2::CENTER_CENTER, "Visualizer", FontId::proportional(fs * 2.2), c.text.c32());
     painter.text(
-        pos2(ui.max_rect().center().x, top - fs * 1.3),
+        pos2(full.center().x, top - fs * 1.5),
         Align2::CENTER_CENTER,
-        "Choose a mode (the Modes button in the top bar comes back here)",
+        "Choose how to listen (Modes in the top bar comes back here)",
         FontId::proportional(fs * 0.85),
         c.text_dim.c32(),
     );
-    for (i, (title, text, act)) in cards.into_iter().enumerate() {
-        let rect = Rect::from_min_size(pos2(left + i as f32 * (card_w + 16.0), top), vec2(card_w, card_h));
-        let resp = ui.interact(rect, ui.scope_id().with(("mode", i)), Sense::click());
-        let hovered = resp.hovered();
-        painter.rect(
-            rect,
-            theme.style.corner_radius,
-            if hovered { c.panel_alt.c32().gamma_multiply(1.2) } else { c.panel_alt.c32() },
-            Stroke::new(if hovered { 1.5 } else { 1.0 }, if hovered { c.accent.c32() } else { c.grid.c32() }),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(rect.left_top() + vec2(16.0, 14.0), Align2::LEFT_TOP, title, FontId::proportional(fs * 1.5), c.text.c32());
-        let galley = painter.layout(text.to_string(), FontId::proportional(fs * 0.85), c.text_dim.c32(), card_w - 32.0);
-        painter.galley(rect.left_top() + vec2(16.0, 18.0 + fs * 1.8), galley, c.text_dim.c32());
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            action = Some(act);
+    let line = Stroke::new(1.5, c.grid.c32());
+    for (g, group) in groups.iter().enumerate() {
+        let gx = left + g as f32 * (group_w + gap);
+        // Group header (not clickable).
+        let head = Rect::from_min_size(pos2(gx, top), vec2(group_w, head_h));
+        painter.rect(head, theme.style.corner_radius, c.panel_alt.c32(), Stroke::new(1.0, c.grid.c32()), egui::StrokeKind::Inside);
+        painter.text(head.left_top() + vec2(14.0, 10.0), Align2::LEFT_TOP, group.title, FontId::proportional(fs * 1.5), c.text.c32());
+        painter.text(head.left_bottom() + vec2(14.0, -10.0), Align2::LEFT_BOTTOM, group.text, FontId::proportional(fs * 0.8), c.text_dim.c32());
+        // Branches down to the options.
+        let child_top = head.bottom() + fs * 2.0;
+        let mid_y = head.bottom() + fs * 1.0;
+        let cxs: Vec<f32> = (0..2).map(|k| gx + k as f32 * (child_w + 12.0) + child_w / 2.0).collect();
+        painter.line_segment([pos2(head.center().x, head.bottom()), pos2(head.center().x, mid_y)], line);
+        painter.line_segment([pos2(cxs[0], mid_y), pos2(cxs[1], mid_y)], line);
+        for (k, (title, text, make)) in group.options.iter().enumerate() {
+            painter.line_segment([pos2(cxs[k], mid_y), pos2(cxs[k], child_top)], line);
+            let rect = Rect::from_min_size(pos2(gx + k as f32 * (child_w + 12.0), child_top), vec2(child_w, child_h));
+            let resp = ui.interact(rect, ui.scope_id().with(("mode", g, k)), Sense::click());
+            let hovered = resp.hovered();
+            painter.rect(
+                rect,
+                theme.style.corner_radius,
+                if hovered { c.panel_alt.c32().gamma_multiply(1.25) } else { c.panel_alt.c32() },
+                Stroke::new(if hovered { 2.0 } else { 1.0 }, if hovered { c.accent.c32() } else { c.grid.c32() }),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(rect.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, *title, FontId::proportional(fs * 1.15), c.text.c32());
+            let galley = painter.layout(text.to_string(), FontId::proportional(fs * 0.8), c.text_dim.c32(), child_w - 24.0);
+            painter.galley(rect.left_top() + vec2(12.0, 14.0 + fs * 1.4), galley, c.text_dim.c32());
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                action = Some(make());
+            }
         }
     }
-    // Recent files under the cards.
-    let list_top = top + card_h + 28.0;
+    // Tools (switches and setup helpers; more to come).
+    let tools_top = top + head_h + fs * 2.0 + child_h + fs * 1.4;
+    let tools = Rect::from_min_size(pos2(left, tools_top), vec2(total_w, fs * 2.2));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(tools));
+    child.horizontal(|ui| {
+        ui.label(RichText::new("Tools").color(c.text_dim.c32()));
+        ui.add_enabled(false, egui::Button::new("Set up song recording"))
+            .on_disabled_hover_text("Coming: save Spotify songs heard in Advanced mode, for Pre-process.");
+    });
+    // Recent files under the tools.
+    let list_top = tools.bottom() + fs;
     if !recent.is_empty() {
-        let area = Rect::from_min_size(pos2(left, list_top), vec2(total_w, ui.max_rect().bottom() - list_top - 8.0));
+        let area = Rect::from_min_size(pos2(left, list_top), vec2(total_w, (full.bottom() - list_top - fs * 2.0).max(0.0)));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         child.label(RichText::new("Recent files").color(c.text_dim.c32()).small());
-        for p in recent.iter().take(8) {
-            let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-            let exists = p.exists();
-            child.horizontal(|ui| {
-                if ui.add_enabled(exists, egui::Button::new("Study").small()).on_hover_text("Open in Study mode").clicked() {
-                    action = Some(LaunchAction::Study(Some(p.clone())));
-                }
-                let r = ui.add_enabled(exists, egui::Button::new(name).frame(false)).on_hover_text(p.display().to_string());
-                if r.clicked() {
-                    action = Some(LaunchAction::File(Some(p.clone())));
-                }
-            });
-        }
+        egui::ScrollArea::vertical().show(&mut child, |ui| {
+            for p in recent.iter().take(8) {
+                let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let exists = p.exists();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(exists, egui::Button::new("Export prep").small()).on_hover_text("Open optimized for exporting").clicked() {
+                        action = Some(LaunchAction::Study(Some(p.clone())));
+                    }
+                    let r = ui.add_enabled(exists, egui::Button::new(name).frame(false)).on_hover_text(p.display().to_string());
+                    if r.clicked() {
+                        action = Some(LaunchAction::File(Some(p.clone())));
+                    }
+                });
+            }
+        });
     }
     painter.text(
-        pos2(ui.max_rect().center().x, ui.max_rect().bottom() - fs),
+        pos2(full.center().x, full.bottom() - fs),
         Align2::CENTER_CENTER,
         "Tip: drop an audio file on the window to open it",
         FontId::proportional(fs * 0.75),

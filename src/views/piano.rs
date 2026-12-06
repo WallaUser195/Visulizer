@@ -65,6 +65,11 @@ pub struct Piano {
     pub chord_stickiness: f32,
     /// With "Color by: Part", give notes that belong to the current chord the chord's color.
     pub chord_note_color: bool,
+    /// File / Study mode: notes come down toward the keys (the song is known ahead) instead of
+    /// rising away from them.
+    pub notes_fall: bool,
+    /// Lines on the roll at each beat, stronger at bar starts (with bar numbers in Study).
+    pub show_beats: bool,
     pub low_key: f32,
     pub high_key: f32,
     pub fft_log2: u32,
@@ -101,6 +106,8 @@ impl Default for Piano {
             rich_chords: true,
             chord_stickiness: 0.3,
             chord_note_color: true,
+            notes_fall: false,
+            show_beats: true,
             low_key: 28.0, // E1
             high_key: 96.0, // C7
             fft_log2: 14,
@@ -185,7 +192,7 @@ impl Piano {
         let auto = if self.auto_gain { cx.auto_gain_db } else { 0.0 };
         let mut now = vec![self.db_min - 1.0; n_keys];
         // Notes mode: detected notes (and their recent history for the roll).
-        let (notes_on, history, now_hop, hop_rate, chords) = {
+        let (notes_on, history, now_hop, hop_rate, chords, falling, beat_lines) = {
             let a = cx.analysis.lock();
             let m = &a.music;
             let span = (self.roll_secs * m.hop_rate) as u64;
@@ -241,7 +248,20 @@ impl Piano {
                 m.note_history.iter().chain(m.notes_on.iter()).copied().collect()
             };
             let source = steady_notes(source, (self.merge_gap_ms / 1000.0 * m.hop_rate) as u64, (self.min_note_ms / 1000.0 * m.hop_rate) as u64, now);
-            for n in &source {
+            // Falling: what comes next (now .. now + span) instead of what was played.
+            let falling = self.notes_fall && deep && a.deep.file.is_some();
+            if falling {
+                for n in &source {
+                    let end = n.end_hop.unwrap_or(u64::MAX);
+                    if (n.start_hop as f64) <= now + span as f64 && end as f64 >= now {
+                        hist.push(*n);
+                        if n.start_hop as f64 <= now {
+                            on.push(crate::music::NoteEvent { end_hop: None, ..*n });
+                        }
+                    }
+                }
+            }
+            for n in source.iter().filter(|_| !falling) {
                 if n.start_hop as f64 > now || n.end_hop.unwrap_or(u64::MAX) < first {
                     continue;
                 }
@@ -260,7 +280,8 @@ impl Piano {
                 let rate = crate::audio::DEEP_RATE as f64;
                 let back = ((self.roll_secs as f64 + 2.0) * rate) as u64;
                 let ahead = if a.deep.file.is_some() {
-                    (CHORD_AHEAD_FILE_SECS * rate) as u64
+                    let secs = if falling { CHORD_AHEAD_FILE_SECS.max(self.roll_secs as f64 + 1.0) } else { CHORD_AHEAD_FILE_SECS };
+                    (secs * rate) as u64
                 } else {
                     a.deep.stems_end.saturating_sub(now_frame).min((CHORD_AHEAD_DEEP_SECS * rate) as u64)
                 };
@@ -342,7 +363,19 @@ impl Piano {
             } else {
                 Vec::new()
             };
-            (on, hist, now, m.hop_rate.max(1.0), chords)
+            // Beat lines over the roll window: (hop, starts a bar, bar number if known).
+            let mut beat_lines = Vec::new();
+            if self.show_beats && self.mode == Mode::Notes && deep {
+                let rate = crate::audio::DEEP_RATE as f64;
+                let span_f = (self.roll_secs as f64 * rate) as u64;
+                let (lo, hi) = if falling { (now_frame, now_frame + span_f) } else { (now_frame.saturating_sub(span_f), now_frame) };
+                let to_hop = |f: u64| f.saturating_sub(m.base_frame) as f64 / crate::music::HOP as f64;
+                for &(f, down) in a.deep.beats.iter().filter(|b| b.0 >= lo && b.0 <= hi) {
+                    let bar = if down { a.deep.grid.as_ref().and_then(|g| g.position(f)).map(|p| p.0) } else { None };
+                    beat_lines.push((to_hop(f), down, bar));
+                }
+            }
+            (on, hist, now, m.hop_rate.max(1.0), chords, falling, beat_lines)
         };
         if self.mode == Mode::Notes {
             // Note strength (0..1) mapped onto the dB scale so the same lighting code applies.
@@ -387,11 +420,34 @@ impl Piano {
         let unit = kb.width() / whites;
 
         if self.mode == Mode::Notes && bars_rect.height() > 8.0 {
-            // Piano roll: each note is a bar rising from its key; the newest touch the keys.
+            // Piano roll: each note is a bar rising from its key (the newest touch the keys), or
+            // falling toward it (File / Study: what's coming reaches the keys when it's heard).
             let size = size_px(bars_rect, ppp);
             let span = (self.roll_secs * hop_rate) as f64;
+            // Height on the roll (0 = at the keys, 1 = top) of a moment in time.
+            let age = |t: f64| -> f64 { if falling { (t - now_hop) / span } else { (now_hop - t) / span } };
+            // Beat lines behind the notes: bar starts stronger, with their number.
+            {
+                let p = ui.painter_at(bars_rect);
+                for &(t, bar_start, number) in &beat_lines {
+                    let y = bars_rect.bottom() - age(t) as f32 * bars_rect.height();
+                    let (w, a) = if bar_start { (1.5, BAR_LINE_ALPHA) } else { (1.0, BEAT_LINE_ALPHA) };
+                    p.hline(bars_rect.x_range(), y, Stroke::new(w, theme.colors.grid.c32().gamma_multiply(a)));
+                    if let Some(n) = number {
+                        p.text(
+                            pos2(bars_rect.left() + 4.0, y - 2.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            format!("{n}"),
+                            egui::FontId::proportional(theme.style.font_size * 0.7),
+                            theme.colors.text_dim.c32(),
+                        );
+                    }
+                }
+            }
             let key_x = |m: i32| keys.iter().find(|k| k.0 == m).map(|&(_, x0, x1)| (x0 / whites, x1 / whites));
-            let all: Vec<crate::music::NoteEvent> = history.iter().chain(notes_on.iter()).copied().collect();
+            // Falling: `history` already holds everything on screen (sounding notes too).
+            let all: Vec<crate::music::NoteEvent> =
+                if falling { history.clone() } else { history.iter().chain(notes_on.iter()).copied().collect() };
             // Color by part: where parts play the same note at once, split the note's column so
             // each part keeps its own color.
             let bars = split_parts(&all, now_hop, color_by == NoteColor::Part)
@@ -402,8 +458,8 @@ impl Piano {
                     let pad = 0.08 * (k1 - k0);
                     let w = (k1 - k0 - 2.0 * pad) / seg.count as f32;
                     let x0 = k0 + pad + w * seg.slice as f32;
-                    let y0 = -1.0 + 2.0 * ((now_hop - seg.end) / span) as f32;
-                    let y1 = -1.0 + 2.0 * ((now_hop - seg.start) / span) as f32;
+                    let (a0, a1) = if falling { (age(seg.start), age(seg.end)) } else { (age(seg.end), age(seg.start)) };
+                    let (y0, y1) = (-1.0 + 2.0 * a0 as f32, -1.0 + 2.0 * a1 as f32);
                     // Split pieces always show their part's color (else they'd blend together).
                     let mut c = match chord_of(&chords, n, now_hop) {
                         Some(ch) if chord_color && seg.count == 1 => theme.notes[ch.root].f32(),
@@ -422,19 +478,19 @@ impl Piano {
             ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(bars_rect, SceneCallback { id, size, fx, layers }));
             // Chord notes: a dot where each note joins the chord it belongs to.
             let painter_roll = ui.painter_at(bars_rect);
-            for n in history.iter().chain(notes_on.iter()) {
+            for n in &all {
                 let Some(chord) = chord_of(&chords, n, now_hop) else { continue };
                 let Some((x0, x1)) = key_x(n.midi) else { continue };
                 let start = chords
                     .iter()
                     .find(|c| c.2 == chord && (c.0 as f64) < n.end_hop.map_or(now_hop, |e| e as f64) && c.1 as f64 > n.start_hop as f64)
                     .map_or(n.start_hop as f64, |c| (c.0 as f64).max(n.start_hop as f64));
-                let age = ((now_hop - start) / span) as f32;
-                if !(0.0..=1.0).contains(&age) {
+                let h = age(start) as f32;
+                if !(0.0..=1.0).contains(&h) {
                     continue;
                 }
                 let x = bars_rect.left() + (x0 + x1) * 0.5 * bars_rect.width();
-                let y = bars_rect.bottom() - age * bars_rect.height() - 3.0;
+                let y = bars_rect.bottom() - h * bars_rect.height() + if falling { 3.0 } else { -3.0 };
                 painter_roll.circle(
                     pos2(x, y),
                     ((x1 - x0) * bars_rect.width() * 0.22).clamp(1.5, 4.0),
@@ -561,6 +617,9 @@ const CHORD_AHEAD_DEEP_SECS: f64 = 1.5;
 const CHORD_AHEAD_FILE_SECS: f64 = 4.0;
 /// Average match a chord needs to be shown (below: no chord rather than a guess).
 const CHORD_MIN_SCORE: f32 = 0.75;
+/// Beat / bar line strength on the roll (times the theme's grid color).
+const BEAT_LINE_ALPHA: f32 = 0.35;
+const BAR_LINE_ALPHA: f32 = 0.9;
 /// Gap between the pieces of a note split by part (pixels).
 const SPLIT_GAP_PX: f32 = 2.0;
 
@@ -684,6 +743,11 @@ impl Piano {
         if self.mode == Mode::Notes {
             slider(ui, "Speed (roll length)", &mut self.roll_secs, 0.5..=20.0, " s", 0.25)
                 .on_hover_text("How much time the roll shows. Shorter = notes move faster. You can also scroll over the roll.");
+            let file = super::file_on(ui.ctx());
+            ui.add_enabled(file, egui::Checkbox::new(&mut self.notes_fall, "Notes fall toward the keys"))
+                .on_hover_text("File / Study mode: show what's coming, reaching the keys as it's heard.")
+                .on_disabled_hover_text("Only in File / Study mode (the song is known ahead).");
+            ui.checkbox(&mut self.show_beats, "Beat and bar lines").on_hover_text("Lines at each beat, stronger at bar starts (numbered in File / Study).");
         }
         super::choice(ui, "Show", &mut self.mode, &[(Mode::Notes, "Detected notes + roll"), (Mode::Spectrum, "Spectrum on keys")]);
         if self.mode == Mode::Notes {

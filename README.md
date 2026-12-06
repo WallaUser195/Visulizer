@@ -8,11 +8,14 @@ cargo run --release
 
 ## Modes
 
-The app opens on a start screen; **Modes** (top bar, left) comes back to it.
+The app opens on a start screen; **Modes** (top bar, left) comes back to it. It's a tree:
+**Live** → **Basic** (any app or device) or **Advanced** (Deep mode, below), and
+**Pre-process** → **Optimize for viewing** (File mode) or **Optimize for exporting** (Study
+mode). **Tools** (below the tree) will hold setup helpers such as song recording.
 
-- **Live**: visualize whatever is playing (pick the app or device in the top bar).
-- **Deep**: Spotify through a few seconds of delay so trained models can look ahead (below).
-- **File**: open an audio file (mp3, flac, wav, ogg, m4a, …; or drop one on the window). The whole
+- **Live → Basic**: visualize whatever is playing (pick the app or device in the top bar).
+- **Live → Advanced (Deep)**: Spotify through a few seconds of delay so trained models can look ahead (below).
+- **Pre-process → Optimize for viewing (File)**: open an audio file (mp3, flac, wav, ogg, m4a, …; or drop one on the window). The whole
   song is analyzed first at the highest quality (stems with two Demucs passes, CREPE pitch,
   note model, beats; a few seconds per minute of music on the RTX 4060), then it plays in the
   app with every Deep view working, no delay. Results are cached per file in
@@ -20,7 +23,7 @@ The app opens on a start screen; **Modes** (top bar, left) comes back to it.
   space), so a file opens instantly the second time. Uses the stem model from Settings → Deep
   mode and switches to the same preset as Deep mode.
 
-- **Study**: like File, plus the study layout. In both, the **Check the song** panel (right;
+- **Pre-process → Optimize for exporting (Study)**: like File, plus the study layout. In both, the **Check the song** panel (right;
   **Hide**, or **Check** in the top bar) walks through the analysis one step at a time while it
   plays, with a click on the beats (higher click = beat 1; on/off and volume at the top):
   **Tempo** (half / as found / double), **Bars** (beats per bar, move beat 1), **Key** (choose,
@@ -141,7 +144,10 @@ chord get a dot (on the roll and on the keys), the chord's name shows in the cor
 clear, and with **Color by: Part** chord notes take the chord's color. In Deep mode chords look
 1.5 s ahead (File / Study: 4 s), so they change less and only show where the harmony is clear;
 there they're found per beat, so quick changes (every two beats, or one) are caught. With
-Color by: Part, notes split by part always show their part colors.
+Color by: Part, notes split by part always show their part colors. **Beat and bar lines** mark
+the beats (bar starts stronger, numbered in File / Study). In File / Study, **Notes fall toward
+the keys** shows what's coming instead of what was played. The Beat view shows the current bar
+and beat in File / Study.
 
 **Pitch view** follows **Vocals**, the **Bass line**, the **Lead melody** (highest instrument
 note), **Guitar** or **Piano** (6 stems), or a **Solo** instrument; Deep mode uses the separated stems. **Auto range** fits the
