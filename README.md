@@ -1,6 +1,6 @@
 # Visualizer
 
-Real-time audio visualizer for this machine (PipeWire, Rust, wgpu). See [PLAN.md](PLAN.md) for the roadmap.
+Real-time audio visualizer for Linux (PipeWire, Rust, wgpu). See [PLAN.md](PLAN.md) for the roadmap.
 
 ```bash
 cargo run --release
@@ -17,7 +17,7 @@ mode). **Tools** (below the tree) will hold setup helpers such as song recording
 - **Live → Advanced (Deep)**: Spotify through a few seconds of delay so trained models can look ahead (below).
 - **Pre-process → Optimize for viewing (File)**: open an audio file (mp3, flac, wav, ogg, m4a, …; or drop one on the window). The whole
   song is analyzed first at the highest quality (stems with two Demucs passes, CREPE pitch,
-  note model, beats; a few seconds per minute of music on the RTX 4060), then it plays in the
+  note model, beats; a few seconds per minute of music on a mid-range NVIDIA GPU), then it plays in the
   app with every Deep view working, no delay. Results are cached per file in
   `~/.cache/visualizer/files/` (about 1.2 MB per second of audio; delete folders there to free
   space), so a file opens instantly the second time. Uses the stem model from Settings → Deep

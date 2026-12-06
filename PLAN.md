@@ -6,8 +6,8 @@ device through PipeWire. It shows classic analysis views and, more importantly, 
 this one computer: no packaging, no cross-platform work.
 
 ## Target system
-- Nobara (Fedora 44), KDE Plasma on **Wayland**, PipeWire 1.6 (pipewire-pulse)
-- RTX 4060 (Vulkan), 12 cores
+- Fedora-based Linux, KDE Plasma on **Wayland**, PipeWire 1.6 (pipewire-pulse)
+- NVIDIA GPU (Vulkan, CUDA for the models)
 - EasyEffects is installed, so apps may be routed through `easyeffects_sink`. Per-app capture
   targets the app's own node, so this doesn't matter for tap mode.
 - Main source: **Spotify** (`application.name = "spotify"`). Test source: local .mp3 files.
@@ -145,7 +145,7 @@ Notes from Phase 2:
 - [x] Every view reads at "now" = newest − delay (`now_frame`, `now_block`, `now_hop`)
 - [x] Python model worker (ml/worker.py, venv in ~/.local/share/visualizer): 2 s regions with
       2 s / 1.5 s context; Demucs htdemucs stems, CREPE vocal pitch, Basic Pitch notes (ONNX,
-      CPU), Beat This! beats/downbeats; ~0.5 s per 2 s region on the RTX 4060
+      CPU), Beat This! beats/downbeats; ~0.5 s per 2 s region on a mid-range NVIDIA GPU
 - [x] Drums from the drum stem (drums-only analyzer); Piano roll from Basic Pitch; Pitch view
       from CREPE with note bars; Beat view from Beat This!; new Stems view; Deep preset
 - Next: tune on real songs; consider a trained drum-transcription model on the drum stem;
