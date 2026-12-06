@@ -72,7 +72,7 @@ fn default_layout() -> Layout {
 }
 
 /// Preset Study mode switches to.
-const STUDY_PRESET: &str = "Study";
+const STUDY_PRESET: &str = "Study chart";
 
 fn default_presets() -> Vec<(&'static str, Preset)> {
     let mut minimal = waveform::Waveform::default();
@@ -167,6 +167,15 @@ fn default_presets() -> Vec<(&'static str, Preset)> {
         split(Axis::Row, 0.5, leaf(1, View::Beat(Default::default())), leaf(2, View::Chroma(Default::default()))),
         leaf(3, View::Piano(Default::default())),
     );
+    // Study chart: the chord chart beside the tempo, the piano roll with falling notes below.
+    let mut falling = crate::views::piano::Piano::default();
+    falling.notes_fall = true;
+    let study_chart = split(
+        Axis::Column,
+        0.5,
+        split(Axis::Row, 0.75, leaf(1, View::Chart(Default::default())), leaf(2, View::Beat(Default::default()))),
+        leaf(3, View::Piano(falling)),
+    );
     vec![
         ("Main", Preset { layout: default_layout(), theme: None }),
         ("Minimal", Preset { layout: Layout::single(View::Waveform(minimal)), theme: None }),
@@ -174,7 +183,8 @@ fn default_presets() -> Vec<(&'static str, Preset)> {
         ("Debug", Preset { layout: Layout { root: Some(*debug), floating: vec![] }, theme: None }),
         ("Musical", Preset { layout: Layout { root: Some(*musical), floating: vec![] }, theme: None }),
         ("Deep", Preset { layout: Layout { root: Some(*deep), floating: vec![] }, theme: None }),
-        (STUDY_PRESET, Preset { layout: Layout { root: Some(*study), floating: vec![] }, theme: None }),
+        ("Study", Preset { layout: Layout { root: Some(*study), floating: vec![] }, theme: None }),
+        (STUDY_PRESET, Preset { layout: Layout { root: Some(*study_chart), floating: vec![] }, theme: None }),
     ]
 }
 
@@ -1046,6 +1056,13 @@ impl eframe::App for VizApp {
             let cx = ViewCtx { theme: &self.themes.current, analysis: &self.analysis.shared, auto_gain_db };
             self.layout_ui.show(&mut self.layout, ui, &cx);
         });
+
+        // A view asked to play from somewhere (chord chart click).
+        if let Some(f) = self.analysis.shared.lock().seek_request.take()
+            && self.file_play.is_some()
+        {
+            self.audio.seek(f);
+        }
 
         // The Stems view's "hear" switches → audio routing.
         let hear = self.analysis.shared.lock().hear;

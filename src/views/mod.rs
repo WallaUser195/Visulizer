@@ -6,6 +6,7 @@
 //! - Every behavioral number is a setting, shown in the view's settings menu.
 
 pub mod beat;
+pub mod chart;
 pub mod chroma;
 pub mod drums;
 pub mod fft;
@@ -45,6 +46,7 @@ pub enum View {
     Beat(beat::Beat),
     Drums(drums::Drums),
     Stems(stems::Stems),
+    Chart(chart::Chart),
 }
 
 /// Space at the top of a module kept clear of important content, so the module's grip
@@ -88,6 +90,7 @@ pub const KINDS: &[(&str, fn() -> View)] = &[
     ("Beat & tempo", || View::Beat(Default::default())),
     ("Drums", || View::Drums(Default::default())),
     ("Stems (Deep)", || View::Stems(Default::default())),
+    ("Chord chart (File / Study)", || View::Chart(Default::default())),
 ];
 
 impl View {
@@ -107,6 +110,7 @@ impl View {
             View::Beat(_) => "Beat & tempo",
             View::Drums(_) => "Drums",
             View::Stems(_) => "Stems",
+            View::Chart(_) => "Chord chart",
         }
     }
 
@@ -148,6 +152,7 @@ impl View {
             View::Beat(v) => v.ui(ui, cx),
             View::Drums(v) => v.ui(ui, cx, id),
             View::Stems(v) => v.ui(ui, cx, id),
+            View::Chart(v) => v.ui(ui, cx),
         };
         // Stays open while adjusting; closes on a click outside the menu.
         egui::Popup::context_menu(&resp)
@@ -172,6 +177,7 @@ impl View {
             View::Beat(v) => v.settings_ui(ui),
             View::Drums(v) => v.settings_ui(ui),
             View::Stems(v) => v.settings_ui(ui),
+            View::Chart(v) => v.settings_ui(ui),
         }
     }
 }

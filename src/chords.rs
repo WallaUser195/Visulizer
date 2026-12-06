@@ -127,7 +127,7 @@ pub fn spans(frames: &[ChromaFrame], settings: &Settings, min_frames: usize, min
     merged
 }
 
-fn score(f: &ChromaFrame, c: &Chord) -> f32 {
+pub fn score(f: &ChromaFrame, c: &Chord) -> f32 {
     let norm = f.treble.iter().map(|v| v * v).sum::<f32>().sqrt();
     if norm < 1e-6 {
         return 0.0;

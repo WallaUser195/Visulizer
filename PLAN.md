@@ -243,11 +243,15 @@ Steps:
 - [x] v0.16: tree start screen (Live → Basic / Advanced; Pre-process → viewing / exporting;
       Tools row); falling notes in File / Study; beat and bar lines on the piano roll (bar
       numbers from the study grid); bar/beat readout in the Beat view
-- [ ] 5b "Will it work" report: beat steadiness, pitch clarity, tonality, separation quality →
-      plain verdict per part (e.g. "chords good, vocal melody unclear").
-- [ ] 5c Chord chart view: bars in rows, one chord per bar/half bar, section labels, current
-      bar highlighted. Better chords: trained chord model (e.g. BTC) checked against the bass
-      stem; key per section.
+- [x] 5b "Will it work" report (v0.17): beat spread (MAD of beat intervals), share of beats
+      with a clear chord, vocals sung vs spoken (CREPE voiced share vs vocal stem activity),
+      which instruments play → colored findings and a verdict at the top of the panel
+- [x] 5c Chord chart view (v0.17): whole-song chords per beat on the study grid (template +
+      Viterbi, unclear beats left empty), rows of bars, new row per section, names where they
+      change (shrunk to fit), current bar + beat highlighted, smooth follow, click to seek.
+      "Study chart" preset (chart + tempo + falling piano roll) used by Study mode.
+      Later: trained chord model (BTC needs a manual checkpoint download); key per section;
+      chord corrections by the user.
 - [ ] 5d Lead sheet view (simple notation): vocal melody quantized to the beat grid (settings:
       shortest note, ornament simplification, swing) as blocks on a staff-like grid, chord
       symbols above, lyrics below (Spicy Lyrics, offset/version check by matching lyric

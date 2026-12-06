@@ -31,8 +31,16 @@ mode). **Tools** (below the tree) will hold setup helpers such as song recording
   add one at the current bar, click a time to play from there) and **Parts** to write out.
   The top shows the current bar, beat and section large; the numbered stepper jumps between
   steps; **Looks right, next** marks a step checked. Corrections are saved per song in
-  `~/.local/share/visualizer/projects/`. Sections show on the song overview. (Chord charts
-  and simple sheet music come next.)
+  `~/.local/share/visualizer/projects/`. Sections show on the song overview.
+  - **Will it work?** (top of the panel): plain findings with a colored dot each (beat
+    steadiness, how many beats have a clear chord, whether the vocals are sung with clear
+    pitch or spoken, which instruments play) and a verdict.
+  - **Chord chart** view (Add view → Chord chart; on in the "Study chart" preset that Study
+    mode switches to): bars in rows with the chord names where they change, a new row for
+    each section (named on the left), the current bar highlighted and kept in view (scroll
+    by hand to look around; it follows again after a few seconds). **Click a bar** to play
+    from there. Settings: bars per row, text size, colors, bar numbers, follow.
+    Chords come from the whole song, one per beat at most, on the corrected beat grid.
 
 | File / Study | Action |
 |---|---|

@@ -88,6 +88,154 @@ pub struct Grid {
     pub sections: Vec<Section>,
     /// (tonic, minor): the user's key or the detected one.
     pub key: Option<(usize, bool)>,
+    /// Chord from each beat to the next (index as `beats`; the last beat has none), and how
+    /// well it matched (0..~1.2).
+    pub chords: Vec<Option<crate::chords::Chord>>,
+    pub chord_scores: Vec<f32>,
+    /// How well this song suits charts and notation.
+    pub report: Report,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Good,
+    Fair,
+    Poor,
+}
+
+/// "Will it work": plain findings per aspect, and an overall verdict.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub verdict: String,
+    pub level: Option<Level>,
+    pub lines: Vec<(Level, String)>,
+}
+
+/// Thresholds for the report.
+const STEADY_BEAT: f32 = 0.03;
+const LOOSE_BEAT: f32 = 0.07;
+const CHORDS_GOOD: f32 = 0.7;
+const CHORDS_FAIR: f32 = 0.4;
+/// A stem counts as playing above this amplitude (in a STEM_BLOCK).
+const STEM_ACTIVE: f32 = 0.02;
+/// Vocal pitch confidence for "sung".
+const VOICED: f32 = 0.4;
+
+fn build_report(track: &FileTrack, grid: &Grid) -> Report {
+    let mut lines = Vec::new();
+    // Beat steadiness: robust spread of beat-to-beat times.
+    let ibis: Vec<f64> = grid.beats.windows(2).map(|w| (w[1] - w[0]) as f64).collect();
+    if let Some(med) = median(ibis.clone()) {
+        let mad = median(ibis.iter().map(|x| (x - med).abs()).collect()).unwrap_or(0.0);
+        let spread = (1.4826 * mad / med) as f32;
+        lines.push(if spread < STEADY_BEAT {
+            (Level::Good, "Beat: steady, bars will line up".to_string())
+        } else if spread < LOOSE_BEAT {
+            (Level::Fair, "Beat: a little loose (live playing); bars mostly line up".to_string())
+        } else {
+            (Level::Poor, "Beat: free or drifting; bars may slip (chords and sections still work)".to_string())
+        });
+    } else {
+        lines.push((Level::Poor, "Beat: none found".to_string()));
+    }
+    // Chords: share of beats with a clear chord.
+    let n = grid.chords.len().saturating_sub(1).max(1);
+    let clear = grid.chords.iter().zip(&grid.chord_scores).filter(|(c, s)| c.is_some() && **s >= CLEAR_CHORD).count() as f32 / n as f32;
+    lines.push(if clear >= CHORDS_GOOD {
+        (Level::Good, format!("Chords: clear on {:.0}% of beats", clear * 100.0))
+    } else if clear >= CHORDS_FAIR {
+        (Level::Fair, format!("Chords: clear on {:.0}% of beats; some gaps", clear * 100.0))
+    } else {
+        (Level::Poor, format!("Chords: only {:.0}% clear; the chart will be sparse", clear * 100.0))
+    });
+    // Parts: how much each plays, and for vocals whether it's sung (clear pitch) or spoken.
+    use crate::ml::{STEM_BASS, STEM_GUITAR, STEM_OTHER, STEM_PIANO, STEM_VOCALS};
+    let blocks = (track.len() / crate::ml::STEM_BLOCK) as usize;
+    let active = |stem: usize| -> f32 {
+        if stem >= track.stem_count || blocks == 0 {
+            return 0.0;
+        }
+        (0..blocks).filter(|&b| {
+            let [lo, hi] = track.stem_block(stem, b as u64);
+            (hi - lo) * 0.5 > STEM_ACTIVE
+        }).count() as f32
+            / blocks as f32
+    };
+    let notes_of = |stem: usize| track.notes.iter().filter(|n| n.stem == stem).count();
+    let vocal_active = active(STEM_VOCALS);
+    if vocal_active < 0.05 {
+        lines.push((Level::Fair, "Vocals: hardly any (instrumental)".to_string()));
+    } else {
+        let voiced = track.vocals.iter().filter(|v| v.2 >= VOICED && v.1 > 0.0).count() as f32 / track.vocals.len().max(1) as f32;
+        let sung = voiced / vocal_active;
+        lines.push(if sung > 0.5 {
+            (Level::Good, format!("Vocal melody: clear pitch ({:.0}% of the song)", voiced * 100.0))
+        } else if sung > 0.3 {
+            (Level::Fair, "Vocal melody: partly clear (effects, harmonies or speech in places)".to_string())
+        } else {
+            (Level::Poor, "Vocals: mostly spoken or unclear pitch (rap?); melody notation won't work".to_string())
+        });
+    }
+    for (stem, name) in [(STEM_PIANO, "Piano"), (STEM_GUITAR, "Guitar"), (STEM_BASS, "Bass"), (STEM_OTHER, "Other instruments")] {
+        if stem >= track.stem_count {
+            continue;
+        }
+        let a = active(stem);
+        let notes = notes_of(stem);
+        if a < 0.05 {
+            continue;
+        }
+        lines.push(if a > 0.3 && notes > 100 {
+            (Level::Good, format!("{name}: plays through most of it ({notes} notes)"))
+        } else {
+            (Level::Fair, format!("{name}: in parts ({notes} notes)"))
+        });
+    }
+    let worst = lines.iter().map(|l| l.0).max();
+    let verdict = match worst {
+        Some(Level::Good) | None => "Good fit for chord charts and sheet music".to_string(),
+        Some(Level::Fair) => "Should work; check the steps below".to_string(),
+        Some(Level::Poor) => "Some things won't work well (see below)".to_string(),
+    };
+    Report { verdict, level: worst, lines }
+}
+
+/// Whole-song chord settings for Study (charts and the report).
+const STUDY_CHORDS: crate::chords::Settings = crate::chords::Settings { rich: true, stickiness: 0.3 };
+/// A beat's chord counts as clear at this match or better.
+const CLEAR_CHORD: f32 = 0.75;
+
+/// Chord per beat for the whole song from the instrument and bass notes (vocals carry the
+/// melody, not the harmony).
+fn song_chords(track: &FileTrack, beats: &[u64]) -> (Vec<Option<crate::chords::Chord>>, Vec<f32>) {
+    use crate::ml::{STEM_BASS, STEM_VOCALS};
+    let n = beats.len().saturating_sub(1);
+    let mut frames = vec![crate::chords::ChromaFrame::default(); n];
+    for note in track.notes.iter().filter(|x| x.stem != STEM_VOCALS) {
+        let pc = note.midi.rem_euclid(12) as usize;
+        let first = beats.partition_point(|&b| b <= note.start).saturating_sub(1);
+        for k in first..n {
+            if beats[k] >= note.end {
+                break;
+            }
+            let overlap = note.end.min(beats[k + 1]).saturating_sub(note.start.max(beats[k])) as f32 / RATE as f32;
+            if note.stem == STEM_BASS {
+                frames[k].bass[pc] += overlap * note.amp;
+            } else {
+                frames[k].treble[pc] += overlap * note.amp;
+            }
+        }
+    }
+    let mut chords = crate::chords::detect(&frames, &STUDY_CHORDS);
+    let scores: Vec<f32> = frames.iter().zip(&chords).map(|(f, c)| c.map_or(0.0, |c| crate::chords::score(f, &c))).collect();
+    // Unclear beats show no chord rather than a guess.
+    for (c, s) in chords.iter_mut().zip(&scores) {
+        if *s < CLEAR_CHORD * 0.85 {
+            *c = None;
+        }
+    }
+    chords.push(None);
+    (chords, scores)
 }
 
 fn median(mut v: Vec<f64>) -> Option<f64> {
@@ -125,7 +273,11 @@ impl Grid {
         let first = downs.first().copied().unwrap_or(0) as i64 + p.bar_shift as i64;
         let first_downbeat = first.rem_euclid(bpb as i64) as usize;
         let frames: Vec<u64> = beats.iter().map(|b| b.0).collect();
+        let (chords, chord_scores) = song_chords(track, &frames);
         let mut grid = Grid {
+            chords,
+            chord_scores,
+            report: Report::default(),
             beats: frames,
             beats_per_bar: bpb,
             first_downbeat,
@@ -141,6 +293,7 @@ impl Grid {
             first.start = 0;
         }
         grid.sections = sections;
+        grid.report = build_report(track, &grid);
         grid
     }
 
@@ -337,6 +490,27 @@ pub fn panel(ui: &mut Ui, theme: &Theme, st: &mut StudyState, now: u64) -> Optio
         });
         let n_done = (0..STEPS.len()).filter(|&i| st.project.done(i)).count();
         ui.label(RichText::new(format!("{n_done} of {} checked · saved for this song", STEPS.len())).color(c.text_dim.c32()));
+        ui.add_space(6.0);
+
+        // ---- Will it work ----
+        let r = &grid.report;
+        let level_col = |l: Level| match l {
+            Level::Good => c.accent.c32(),
+            Level::Fair => c.warn.c32(),
+            Level::Poor => c.clip.c32(),
+        };
+        egui::CollapsingHeader::new(RichText::new(format!("Will it work? {}", r.verdict)).color(r.level.map_or(c.text.c32(), level_col)))
+            .id_salt("report")
+            .default_open(true)
+            .show(ui, |ui| {
+                for (l, text) in &r.lines {
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(egui::vec2(fs * 0.8, fs), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), fs * 0.25, level_col(*l));
+                        ui.label(RichText::new(text).color(c.text.c32()));
+                    });
+                }
+            });
         ui.add_space(6.0);
 
         // ---- Now: bar, beat, section ----
